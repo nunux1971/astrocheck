@@ -232,7 +232,9 @@ Le classement par score se prête bien au tri à la main : en partant du bas de 
 
 À la fin de l'analyse, AstroCheck rejette d'office les images qui s'écartent nettement du reste de la série. Elles apparaissent en **orange barré**, pour les distinguer des images que vous rejetez vous-même, en rouge. Une fenêtre résume combien d'images sont écartées et pour quelles raisons ; la colonne **Raison** indique pour chaque image pourquoi elle est écartée : flou, étoiles allongées, peu d'étoiles, fond élevé, lumière parasite, aucune étoile ou netteté. Elle affiche « à la main » pour vos propres rejets, et « gardée (…) » quand vous avez récupéré une image présélectionnée. Survolez la raison pour voir le détail chiffré, et cliquez sur le titre de la colonne pour regrouper les images par raison.
 
-La présélection n'est qu'une proposition. Parcourez les images orange et appuyez sur Espace pour garder celles qui vous conviennent. Rien n'est déplacé sur le disque tant que vous n'utilisez pas Tri ▸ Déplacer les fichiers rejetés.
+Les images rejetées, par la présélection ou à la main, quittent les onglets **Brutes**, **Darks**, **Flats**… pour l'onglet **Rejetées**, à droite. L'onglet **Toutes** garde la vue d'ensemble, avec les rejetées toujours en bas de la liste, quelle que soit la colonne de tri. Quand vous rejetez une image avec Espace, la sélection passe à la suivante sans remonter en haut de la liste. Un clic sur une image rejetée dans le graphique de la nuit ouvre l'onglet Rejetées.
+
+La présélection n'est qu'une proposition. Parcourez l'onglet **Rejetées** et appuyez sur Espace pour garder les images qui vous conviennent : elles retournent parmi les brutes. Rien n'est déplacé sur le disque tant que vous n'utilisez pas Tri ▸ Déplacer les fichiers rejetés.
 
 ### Régler les critères
 

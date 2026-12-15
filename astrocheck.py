@@ -4746,11 +4746,17 @@ class ImageView(QGraphicsView):
 
 class ImageItem(QTreeWidgetItem):
     """Ligne de la liste ; le tri suit la valeur numérique des colonnes de
-    mesure, les images non mesurées restant toujours en bas."""
+    mesure, les images rejetées puis les images non mesurées restant
+    toujours en bas."""
 
     def __lt__(self, other):
         tree = self.treeWidget()
         col = tree.sortColumn() if tree else 0
+        ra, rb = bool(self.data(0, ROLE_REJ)), bool(other.data(0, ROLE_REJ))
+        if ra != rb:
+            descending = (tree is not None and tree.header().sortIndicatorOrder()
+                          == Qt.SortOrder.DescendingOrder)
+            return ra == descending           # rejetée en bas, quel que soit le sens
         if col == COL_NAME:
             return self.text(0) < other.text(0)
         a, b = self.data(col, ROLE_SORT), other.data(col, ROLE_SORT)
@@ -7796,6 +7802,14 @@ class MainWindow(QMainWindow):
         self.header_view.clear()
         self.update_count()
 
+    def update_count_quiet(self):
+        """Comme update_count, sans changer l'image affichée."""
+        self._quiet_tabs = True
+        try:
+            self.update_count()
+        finally:
+            self._quiet_tabs = False
+
     def update_count(self):
         n = self.list.count()
         items = self.all_items()
@@ -7803,6 +7817,9 @@ class MainWindow(QMainWindow):
         a = sum(1 for it in items
                 if it.data(0, ROLE_REJ) and it.data(0, ROLE_AUTO))
         auto = f" (dont {a} par la présélection)" if a else ""
+        if r != getattr(self, "_rej_seen", None):          # une rejetée descend
+            self._rej_seen = r
+            self.resort()
         text = f"{n} image(s)   —   {n - r} gardée(s), {r} rejetée(s){auto}"
         counts = {}
         for it in items:
@@ -7812,7 +7829,13 @@ class MainWindow(QMainWindow):
             text += "\n" + " · ".join(type_count(t, counts[t])
                                        for t in FRAME_TYPES if t in counts)
         self.count_label.setText(text)
-        self.update_type_tabs(counts)
+        kept = {}
+        for it in items:
+            if not it.data(0, ROLE_REJ):
+                t = (it.data(0, ROLE_META) or {}).get("type", "light")
+                kept[t] = kept.get(t, 0) + 1
+        self.update_type_tabs(counts, kept, r,
+                              select=not getattr(self, "_quiet_tabs", False))
         self.update_series_box()
         self.refresh_graph()
 
@@ -7820,12 +7843,18 @@ class MainWindow(QMainWindow):
 
     TAB_LABELS = {None: "Toutes", "light": "Brutes", "dark": "Darks",
                   "flat": "Flats", "darkflat": "Darks de flat",
-                  "bias": "Offsets", "master": "Résultats"}
+                  "bias": "Offsets", "master": "Résultats", "rejected": "Rejetées"}
 
-    def update_type_tabs(self, counts):
-        """Un onglet par type d'image présent, plus « Toutes »."""
+    def update_type_tabs(self, counts, kept=None, n_rej=0, select=True):
+        """Un onglet par type d'image présent (images gardées), plus « Toutes »
+        (tout, rejetées en bas) et « Rejetées »."""
+        kept = counts if kept is None else kept
         keys = [t for t in FRAME_TYPES if counts.get(t)]
-        keys = ([None] + keys) if len(keys) > 1 else []
+        keys = ([None] + keys) if len(keys) > 1 else keys
+        if n_rej:
+            keys = keys + ["rejected"]
+        elif len(keys) == 1:
+            keys = []
         total = sum(counts.values())
         if keys != self.tab_keys:
             current = self.current_tab_key()
@@ -7836,16 +7865,16 @@ class MainWindow(QMainWindow):
             for k in keys:
                 self.type_tabs.addTab("")
             self.tab_keys = keys
-            if first_time and "light" in keys:
-                current = "light"          # les brutes d'abord
+            if (first_time or current == "rejected") and "light" in keys:
+                current = "light"          # les brutes d'abord ; plus de rejetées : retour aux brutes
             idx = keys.index(current) if current in keys else 0
             self.type_tabs.setCurrentIndex(idx)
             self.type_tabs.blockSignals(False)
             self.type_tabs.setVisible(bool(keys))
-            self.apply_type_filter()
         for i, k in enumerate(keys):
-            n = total if k is None else counts.get(k, 0)
+            n = total if k is None else n_rej if k == "rejected" else kept.get(k, 0)
             self.type_tabs.setTabText(i, f"{self.TAB_LABELS[k]} ({n})")
+        self.apply_type_filter(select=select)
 
     def current_tab_key(self):
         i = self.type_tabs.currentIndex()
@@ -7855,13 +7884,38 @@ class MainWindow(QMainWindow):
         if key in self.tab_keys:
             self.type_tabs.setCurrentIndex(self.tab_keys.index(key))
 
-    def apply_type_filter(self, *_):
-        key = self.current_tab_key()
+    def tab_shows(self, key, it):
+        """L'onglet key montre-t-il la ligne it ? « Toutes » montre tout ;
+        « Rejetées » les rejetées ; un onglet de type, les gardées de ce type."""
+        if key == "rejected":
+            return bool(it.data(0, ROLE_REJ))
+        if key is None:
+            return True
+        return self.item_type(it) == key and not it.data(0, ROLE_REJ)
+
+    def reveal(self, item):
+        """Affiche un onglet où la ligne est visible."""
+        if item is None or not item.isHidden() or not self.tab_keys:
+            return
+        for key in (self.item_type(item), "rejected", None):
+            if key in self.tab_keys and self.tab_shows(key, item):
+                self.show_type_tab(key)
+                return
+
+    def resort(self):
+        """Retrie la liste (une image rejetée descend en bas)."""
+        if self.list.isSortingEnabled():
+            self.list.sortItems(self.list.sortColumn(),
+                                self.list.header().sortIndicatorOrder())
+
+    def apply_type_filter(self, *_, select=True):
+        key = self.current_tab_key() if self.tab_keys else None
         self.list.setUpdatesEnabled(False)
         for it in self.all_items():
-            it.setHidden((key is not None and self.item_type(it) != key)
-                         or not self.in_work(it))
+            it.setHidden(not self.tab_shows(key, it) or not self.in_work(it))
         self.list.setUpdatesEnabled(True)
+        if not select:
+            return
         cur = self.list.currentItem()
         if cur is None or cur.isHidden():
             self.list.clearSelection()
@@ -7946,14 +8000,31 @@ class MainWindow(QMainWindow):
         if not items:
             return
         new_state = not all(it.data(0, ROLE_REJ) for it in items)
+        # voisines visibles, avant que la liste ne change (l'image marquée
+        # peut changer d'onglet ou descendre en bas de la liste)
+        rows = sorted(self.list.row(it) for it in items)
+        marked = set(id(it) for it in items)
+        after = [self.list.item(r) for r in range(rows[-1] + 1, self.list.count())]
+        before = [self.list.item(r) for r in range(rows[0] - 1, -1, -1)]
+        after = [it for it in after if not it.isHidden() and id(it) not in marked]
+        before = [it for it in before if not it.isHidden() and id(it) not in marked]
+        cur = self.list.currentItem()
         for it in items:
             self.set_rejected(it, new_state, manual=True)
-        self.update_count()
-        if (len(items) == 1 and self.advance_cb.isChecked()
-                and not self.play_action.isChecked()):
-            nxt = self.visible_row(self.list.row(items[0]), +1)
-            if nxt is not None:
-                self.list.setCurrentRow(nxt)
+        self.resort()
+        self.update_count_quiet()
+        advance = (len(items) == 1 and self.advance_cb.isChecked()
+                   and not self.play_action.isChecked())
+        gone = any(it.isHidden() for it in items)
+        if advance or gone:
+            target = next((it for it in after if not it.isHidden()), None) \
+                or next((it for it in before if not it.isHidden()), None)
+            if target is not None:
+                self.list.clearSelection()
+                self.list.setCurrentItem(target)
+                self.list.scrollToItem(target)
+        elif cur is not None:
+            self.list.scrollToItem(cur)
 
     def unmark_all(self):
         for it in self.all_items():
@@ -8643,8 +8714,7 @@ class MainWindow(QMainWindow):
     def goto_reference(self):
         ref = self.reference_src()
         item = self.find_item(ref) if ref is not None else None
-        if item is not None and item.isHidden():
-            self.show_type_tab("light")
+        self.reveal(item)
         if item is not None:
             self.list.setCurrentRow(self.list.row(item))
             self.list.setFocus()
@@ -8758,6 +8828,7 @@ class MainWindow(QMainWindow):
                     self.set_rejected(it, False)
             self.update_item(it)
         self.list.setSortingEnabled(sorting)
+        self.resort()
         self.update_count()
         n = len(ms)
         if not n:
@@ -9067,8 +9138,7 @@ class MainWindow(QMainWindow):
 
     def goto_src(self, src):
         item = self.find_item(src)
-        if item is not None and item.isHidden():
-            self.show_type_tab(self.item_type(item))
+        self.reveal(item)
         if item is not None:
             self.list.setCurrentRow(self.list.row(item))
             self.list.setFocus()
