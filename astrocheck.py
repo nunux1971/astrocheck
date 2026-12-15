@@ -939,13 +939,16 @@ def detect_trail(resid, noise):
 
 
 def sky_irregularity(bgmap, rowflip=False):
-    """Lumière parasite : de combien les zones les plus claires du fond (le
-    dixième le plus clair du champ) dépassent son niveau médian, et où.
+    """Lumière parasite : lumière en trop d'une tache claire sur le fond.
     Une branche ou un toit éclairés, un reflet, un phare, la buée qui diffuse
-    une lumière voisine dessinent une grande tache claire que la médiane du
-    fond ne voit pas. rowflip : l'image s'affiche retournée (convention FITS,
-    1re ligne en bas), pour nommer la zone comme on la voit.
-    Renvoie (excès, zone parmi ZONE_NAMES)."""
+    une lumière voisine dessinent une tache claire, petite ou grande, que la
+    médiane du fond ne voit pas. La carte du fond est découpée en cases ;
+    l'excès des cases qui dépassent nettement le fond de l'image (trois
+    dispersions) est cumulé et ramené au champ entier. Un gradient régulier
+    (pollution lumineuse, Lune) ne donne rien, quelle que soit sa force ; une
+    petite nébuleuse brillante, presque rien. rowflip : l'image s'affiche
+    retournée (convention FITS, 1re ligne en bas), pour nommer la zone comme
+    on la voit. Renvoie (excès moyen sur le champ, zone parmi ZONE_NAMES)."""
     h, w = bgmap.shape
     ny = 6
     nx = max(6, int(round(ny * w / float(h))))
@@ -954,17 +957,14 @@ def sky_irregularity(bgmap, rowflip=False):
         return None, None
     cells = bgmap[:ch * ny, :cw * nx].reshape(ny, ch, nx, cw).mean(axis=(1, 3))
     dev = cells - float(np.median(cells))
-    hi = float(np.percentile(dev, 90))
-    lo = -float(np.percentile(dev, 10))
-    excess = max(hi, lo)
-    # où se trouve la tache : centre des cases du dixième le plus clair (ou le
-    # plus sombre) ; comptées sans pondération, pour qu'une nébuleuse brillante
-    # mais petite n'emporte pas la position
-    d = dev if hi >= lo else -dev
-    wgt = (d >= excess).astype(np.float64)
+    mad = 1.4826 * float(np.median(np.abs(dev)))
+    over = np.clip(dev - 3.0 * mad, 0, None)
+    excess = float(over.sum() / dev.size)
+    if excess <= 0:
+        return 0.0, None
     rr, cc = np.mgrid[0:ny, 0:nx]
-    r = float((wgt * (rr + 0.5)).sum() / wgt.sum())
-    c = float((wgt * (cc + 0.5)).sum() / wgt.sum())
+    r = float((over * (rr + 0.5)).sum() / over.sum())
+    c = float((over * (cc + 0.5)).sum() / over.sum())
     if rowflip:
         r = ny - r
     return excess, ZONE_NAMES[min(2, int(3 * r / ny))][min(2, int(3 * c / nx))]
@@ -1173,16 +1173,18 @@ def glow_limit(values, k, noise):
     """Seuil de lumière parasite. Deux références : toute la série, et sa
     moitié la plus propre, qui reste juste même quand la lueur touche la
     majorité des poses ; le seuil le plus bas des deux est retenu. Une lueur
-    doit aussi dépasser deux fois le bruit : une série très régulière n'écarte
-    pas un léger gradient. Renvoie (seuil, médiane de la série)."""
+    doit aussi dépasser 0,3 fois le bruit : une série très régulière n'écarte
+    pas une infime tache. Renvoie (seuil, médiane de la série)."""
     v = np.sort(np.array([x for x in values if x is not None], dtype=float))
     if len(v) < 4:
         return None, (float(np.median(v)) if len(v) else None)
-    floor = max(2.0 * noise, 1e-6)
+    # l'excès est une moyenne sur tout le champ : une tache sur 5 % du champ,
+    # plus claire de six fois le bruit, vaut 0,3 × bruit
+    floor = max(0.3 * noise, 1e-6)
 
     def lim(sub):
         med = float(np.median(sub))
-        sd = max(1.4826 * float(np.median(np.abs(sub - med))), 0.25 * noise)
+        sd = max(1.4826 * float(np.median(np.abs(sub - med))), 0.15 * noise)
         return max(med + k * sd, med + floor)
     return min(lim(v), lim(v[: (len(v) + 1) // 2])), float(np.median(v))
 
@@ -1259,8 +1261,8 @@ def preselect(measures, crit):
                 add(k, f"fond élevé : {fr(m['bg'], 0)} (médiane {fr(med_b, 0)})")
             med_g, lim_g = lim["glow"][:2]
             if lim_g is not None and m.get("glow") is not None and m["glow"] > lim_g:
-                add(k, f"lumière parasite ({m.get('glow_zone') or 'champ'}) : fond "
-                       f"plus clair de {fr(m['glow'], 0)} (médiane {fr(med_g, 0)})")
+                add(k, f"lumière parasite ({m.get('glow_zone') or 'champ'}) : excès "
+                       f"{fr(m['glow'], 1)} (médiane {fr(med_g, 1)}, seuil {fr(lim_g, 1)})")
     else:
         med_sh = _median(m["sharp"] for m in ms.values()) or 1.0
         for k, m in ms.items():
