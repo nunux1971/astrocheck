@@ -938,36 +938,64 @@ def detect_trail(resid, noise):
             "line": (float(x0), float(y0), float(x1), float(y1))}
 
 
-def sky_irregularity(bgmap, rowflip=False):
-    """Lumière parasite : lumière en trop d'une tache claire sur le fond.
-    Une branche ou un toit éclairés, un reflet, un phare, la buée qui diffuse
-    une lumière voisine dessinent une tache claire, petite ou grande, que la
-    médiane du fond ne voit pas. La carte du fond est découpée en cases ;
-    l'excès des cases qui dépassent nettement le fond de l'image (trois
-    dispersions) est cumulé et ramené au champ entier. Un gradient régulier
-    (pollution lumineuse, Lune) ne donne rien, quelle que soit sa force ; une
-    petite nébuleuse brillante, presque rien. rowflip : l'image s'affiche
-    retournée (convention FITS, 1re ligne en bas), pour nommer la zone comme
-    on la voit. Renvoie (excès moyen sur le champ, zone parmi ZONE_NAMES)."""
+def bg_cells(bgmap, ny=6):
+    """Carte du fond réduite à une grille d'environ 6 × 11 cases (moyennes)."""
     h, w = bgmap.shape
-    ny = 6
     nx = max(6, int(round(ny * w / float(h))))
     ch, cw = h // ny, w // nx
     if ch < 1 or cw < 1:
-        return None, None
-    cells = bgmap[:ch * ny, :cw * nx].reshape(ny, ch, nx, cw).mean(axis=(1, 3))
-    dev = cells - float(np.median(cells))
-    mad = 1.4826 * float(np.median(np.abs(dev)))
-    over = np.clip(dev - 3.0 * mad, 0, None)
-    excess = float(over.sum() / dev.size)
-    if excess <= 0:
-        return 0.0, None
-    rr, cc = np.mgrid[0:ny, 0:nx]
-    r = float((over * (rr + 0.5)).sum() / over.sum())
-    c = float((over * (cc + 0.5)).sum() / over.sum())
-    if rowflip:
-        r = ny - r
-    return excess, ZONE_NAMES[min(2, int(3 * r / ny))][min(2, int(3 * c / nx))]
+        return None
+    return bgmap[:ch * ny, :cw * nx].reshape(ny, ch, nx, cw).mean(axis=(1, 3))
+
+
+GLOW_Q = 30          # ciel habituel : 30e centile de la série, case par case
+GLOW_QOFF = 15       # niveau du ciel d'une pose : 15e centile de ses cases
+GLOW_NOISE = 0.6     # écart minimal d'une case, en bruit de pixel (× 3)
+GLOW_OBJECT = 0.5    # tolérance là où l'objet est brillant (moitié de son éclat)
+
+
+def series_glow(measures):
+    """Lumière parasite de chaque image d'une série (lumière en trop, ramenée
+    au champ entier), écrite dans m["glow"] et m["glow_zone"].
+
+    Chaque image est comparée, case par case, au ciel habituel de la série :
+    le 30e centile de toutes les images pour chaque case, qui contient le
+    gradient de pollution lumineuse et l'objet, mais pas une lueur passagère,
+    même présente sur la majorité des poses. Le niveau d'ensemble de chaque
+    image (transparence) est retiré sur sa partie la plus sombre. Une case ne
+    compte qu'au-delà de trois fois la dispersion de la partie sombre (au
+    moins 0,6 fois le bruit), et, là où l'objet est brillant, au-delà de la
+    moitié de son éclat : une nébuleuse lumineuse, un peu déplacée ou plus
+    ou moins nette, ne fait pas écarter une bonne image."""
+    groups = {}
+    for m in measures:
+        m["glow"], m["glow_zone"] = None, None
+        g = m.get("bggrid")
+        if g is not None:
+            groups.setdefault(np.shape(g), []).append(m)
+    for shape, ms in groups.items():
+        if len(ms) < 4 or len(shape) != 2:
+            continue
+        G = np.array([m["bggrid"] for m in ms], dtype=np.float64)
+        N = G - np.percentile(G.reshape(len(G), -1), GLOW_QOFF, axis=1)[:, None, None]
+        R = np.percentile(N, GLOW_Q, axis=0)
+        obj = np.clip(R - np.median(R), 0, None)
+        ny, nx = shape
+        rr, cc = np.mgrid[0:ny, 0:nx]
+        for m, g in zip(ms, G):
+            res = g - R
+            res = res - np.percentile(res, GLOW_QOFF)
+            low = res[res <= np.percentile(res, 50)]
+            sig = max(1.4826 * float(np.median(np.abs(low - np.median(low)))),
+                      GLOW_NOISE * float(m.get("noise") or 1.0))
+            over = np.clip(res - 3.0 * sig - GLOW_OBJECT * obj, 0, None)
+            m["glow"] = float(over.sum() / over.size)
+            if m["glow"] > 0:
+                r = float((over * (rr + 0.5)).sum() / over.sum())
+                c = float((over * (cc + 0.5)).sum() / over.sum())
+                if m.get("rowflip"):
+                    r = ny - r
+                m["glow_zone"] = ZONE_NAMES[min(2, int(3 * r / ny))][min(2, int(3 * c / nx))]
 
 
 def measure_data(data, header):
@@ -992,8 +1020,7 @@ def measure_data(data, header):
     noise = float(np.median(np.abs(s - np.median(s)))) * 1.4826
     noise = max(noise, 1e-3)
     bg = float(np.median(subsample(img)))
-    glow, glow_zone = sky_irregularity(
-        bgmap, str(header.get("ROWORDER", "")).strip().upper() != "TOP-DOWN")
+    bgcells = bg_cells(bgmap)
 
     sm = box3(resid_full)
     sm_noise = noise / 3.0
@@ -1065,8 +1092,8 @@ def measure_data(data, header):
         "measured": len(fwhms),
         "coverage": len(cells) / 16.0,      # étoiles réparties dans le champ
         "bg": bg,
-        "glow": glow,                       # lumière parasite (excès du fond)
-        "glow_zone": glow_zone,
+        # fond par cases, pour la lumière parasite (jugée sur toute la série)
+        "bggrid": np.round(bgcells, 1) if bgcells is not None else None,
         "noise": noise,
         "sharp": sharp,
         "arcsec": pixel_scale(header),
@@ -1211,6 +1238,7 @@ def preselect_limits(measures, crit):
         sd_s = max(sd_s, 0.03 * med_s)
         med_e, sd_e = spread((m["ecc"] for m in ms), 0.03)
         med_b, sd_b = spread((m["bg"] for m in ms), 0.5 * med_n)
+        series_glow(ms)
         lim_g, med_g = glow_limit([m.get("glow") for m in ms], crit.get("glow", 3.0), med_n)
         return {
             "mode": "stars",
