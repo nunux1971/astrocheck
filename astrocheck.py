@@ -111,7 +111,8 @@ LEFT_COLUMNS = (COL_NAME, COL_TYPE, COL_REASON)
 # libellés courts de la colonne Raison
 REASON_SHORT = {"dark": "dark non conforme", "flatbad": "flat non conforme", "fwhm": "flou", "ecc": "étoiles allongées",
                 "stars": "peu d'étoiles", "bg": "fond élevé",
-                "none": "aucune étoile", "sharp": "netteté"}
+                "none": "aucune étoile", "sharp": "netteté",
+                "glow": "lumière parasite"}
 
 # nom affiché -> (type, paramètre a, paramètre b)
 #   stf : a = écrêtage des ombres (en MAD), b = fond de ciel cible
@@ -637,6 +638,7 @@ PRESELECT_DEFAULTS = OrderedDict([
     ("stars", 3.0),     # étoiles : écart maximal sous la médiane (× dispersion)
     ("ecc", 3.0),       # excentricité : écart maximal au-dessus (× dispersion)
     ("bg", 3.0),        # fond : écart maximal au-dessus (× dispersion)
+    ("glow", 3.0),      # lumière parasite : écart maximal au-dessus (× dispersion)
     ("sharp", 70.0),    # netteté min (planétaire), en % de la médiane
 ])
 ECC_ALWAYS_OK = 0.50    # en dessous, les étoiles sont jugées assez rondes
@@ -936,6 +938,38 @@ def detect_trail(resid, noise):
             "line": (float(x0), float(y0), float(x1), float(y1))}
 
 
+def sky_irregularity(bgmap, rowflip=False):
+    """Lumière parasite : de combien les zones les plus claires du fond (le
+    dixième le plus clair du champ) dépassent son niveau médian, et où.
+    Une branche ou un toit éclairés, un reflet, un phare, la buée qui diffuse
+    une lumière voisine dessinent une grande tache claire que la médiane du
+    fond ne voit pas. rowflip : l'image s'affiche retournée (convention FITS,
+    1re ligne en bas), pour nommer la zone comme on la voit.
+    Renvoie (excès, zone parmi ZONE_NAMES)."""
+    h, w = bgmap.shape
+    ny = 6
+    nx = max(6, int(round(ny * w / float(h))))
+    ch, cw = h // ny, w // nx
+    if ch < 1 or cw < 1:
+        return None, None
+    cells = bgmap[:ch * ny, :cw * nx].reshape(ny, ch, nx, cw).mean(axis=(1, 3))
+    dev = cells - float(np.median(cells))
+    hi = float(np.percentile(dev, 90))
+    lo = -float(np.percentile(dev, 10))
+    excess = max(hi, lo)
+    # où se trouve la tache : centre des cases du dixième le plus clair (ou le
+    # plus sombre) ; comptées sans pondération, pour qu'une nébuleuse brillante
+    # mais petite n'emporte pas la position
+    d = dev if hi >= lo else -dev
+    wgt = (d >= excess).astype(np.float64)
+    rr, cc = np.mgrid[0:ny, 0:nx]
+    r = float((wgt * (rr + 0.5)).sum() / wgt.sum())
+    c = float((wgt * (cc + 0.5)).sum() / wgt.sum())
+    if rowflip:
+        r = ny - r
+    return excess, ZONE_NAMES[min(2, int(3 * r / ny))][min(2, int(3 * c / nx))]
+
+
 def measure_data(data, header):
     """Mesure une image (float32 2D ou HxWx3). Renvoie un dict."""
     scale = 1
@@ -958,6 +992,8 @@ def measure_data(data, header):
     noise = float(np.median(np.abs(s - np.median(s)))) * 1.4826
     noise = max(noise, 1e-3)
     bg = float(np.median(subsample(img)))
+    glow, glow_zone = sky_irregularity(
+        bgmap, str(header.get("ROWORDER", "")).strip().upper() != "TOP-DOWN")
 
     sm = box3(resid_full)
     sm_noise = noise / 3.0
@@ -1029,6 +1065,8 @@ def measure_data(data, header):
         "measured": len(fwhms),
         "coverage": len(cells) / 16.0,      # étoiles réparties dans le champ
         "bg": bg,
+        "glow": glow,                       # lumière parasite (excès du fond)
+        "glow_zone": glow_zone,
         "noise": noise,
         "sharp": sharp,
         "arcsec": pixel_scale(header),
@@ -1118,6 +1156,8 @@ def reason_kind(reason):
         return "ecc"
     if reason.startswith("fond"):
         return "bg"
+    if reason.startswith("lumière"):
+        return "glow"
     if reason.startswith("aucune"):
         return "none"
     if reason.startswith("netteté"):
@@ -1127,6 +1167,24 @@ def reason_kind(reason):
     if reason.startswith("flat :"):
         return "flatbad"
     return "stars"
+
+
+def glow_limit(values, k, noise):
+    """Seuil de lumière parasite. Deux références : toute la série, et sa
+    moitié la plus propre, qui reste juste même quand la lueur touche la
+    majorité des poses ; le seuil le plus bas des deux est retenu. Une lueur
+    doit aussi dépasser deux fois le bruit : une série très régulière n'écarte
+    pas un léger gradient. Renvoie (seuil, médiane de la série)."""
+    v = np.sort(np.array([x for x in values if x is not None], dtype=float))
+    if len(v) < 4:
+        return None, (float(np.median(v)) if len(v) else None)
+    floor = max(2.0 * noise, 1e-6)
+
+    def lim(sub):
+        med = float(np.median(sub))
+        sd = max(1.4826 * float(np.median(np.abs(sub - med))), 0.25 * noise)
+        return max(med + k * sd, med + floor)
+    return min(lim(v), lim(v[: (len(v) + 1) // 2])), float(np.median(v))
 
 
 def preselect_limits(measures, crit):
@@ -1151,6 +1209,7 @@ def preselect_limits(measures, crit):
         sd_s = max(sd_s, 0.03 * med_s)
         med_e, sd_e = spread((m["ecc"] for m in ms), 0.03)
         med_b, sd_b = spread((m["bg"] for m in ms), 0.5 * med_n)
+        lim_g, med_g = glow_limit([m.get("glow") for m in ms], crit.get("glow", 3.0), med_n)
         return {
             "mode": "stars",
             "fwhm": (med_f, crit["fwhm"] * med_f if med_f else None, +1),
@@ -1158,6 +1217,7 @@ def preselect_limits(measures, crit):
                     if med_e is not None else None, +1),
             "stars": (med_s, med_s - crit["stars"] * sd_s, -1),
             "bg": (med_b, med_b + crit["bg"] * sd_b, +1),
+            "glow": (med_g, lim_g, +1),
         }
     med_sh = _median(m["sharp"] for m in ms) or 1.0
     med_b, sd_b = spread((m["bg"] for m in ms), 1e-6)
@@ -1197,6 +1257,10 @@ def preselect(measures, crit):
                 add(k, f"{m['stars']} étoiles (médiane {int(med_s)})")
             if m["bg"] > lim_b:
                 add(k, f"fond élevé : {fr(m['bg'], 0)} (médiane {fr(med_b, 0)})")
+            med_g, lim_g = lim["glow"][:2]
+            if lim_g is not None and m.get("glow") is not None and m["glow"] > lim_g:
+                add(k, f"lumière parasite ({m.get('glow_zone') or 'champ'}) : fond "
+                       f"plus clair de {fr(m['glow'], 0)} (médiane {fr(med_g, 0)})")
     else:
         med_sh = _median(m["sharp"] for m in ms.values()) or 1.0
         for k, m in ms.items():
@@ -4726,7 +4790,8 @@ class NightGraph(QWidget):
             self.panels = [("sharp", "Netteté (%)", 0), ("bg", "Fond", 0)]
         else:
             self.panels = [("fwhm", "FWHM (px)", 2), ("ecc", "Excent.", 2),
-                           ("stars", "Étoiles", 0), ("bg", "Fond", 0)]
+                           ("stars", "Étoiles", 0), ("bg", "Fond", 0),
+                           ("glow", "Lumière parasite", 0)]
             if rot:
                 self.panels.append(("rot", "Rotation (°)", 1))
         if alt:
@@ -4765,7 +4830,7 @@ class NightGraph(QWidget):
                 x = x0_ + (date - t_start).total_seconds() / 60.0
             else:
                 x = float(i + 1)
-            vals = {k: m.get(k) for k in ("fwhm", "ecc", "stars", "bg")}
+            vals = {k: m.get(k) for k in ("fwhm", "ecc", "stars", "bg", "glow")}
             vals["rot"] = rot.get(src)
             vals["alt"] = alt.get(src)
             if planet and med_sh:
@@ -5494,14 +5559,17 @@ class PreselectDialog(QDialog):
             "stars": spin(0.5, 50, 0.5, 1, criteria["stars"], " × dispersion"),
             "ecc": spin(0.5, 50, 0.5, 1, criteria["ecc"], " × dispersion"),
             "bg": spin(0.5, 50, 0.5, 1, criteria["bg"], " × dispersion"),
+            "glow": spin(0.5, 50, 0.5, 1, criteria.get("glow", PRESELECT_DEFAULTS["glow"]),
+                         " × dispersion"),
             "sharp": spin(0, 100, 5, 0, criteria["sharp"], " % de la médiane"),
         }
         labels = {"fwhm": "FWHM maximale",
                   "stars": "Étoiles : écart maximal (en moins)",
                   "ecc": "Excentricité : écart maximal",
                   "bg": "Fond de ciel : écart maximal",
+                  "glow": "Lumière parasite : écart maximal",
                   "sharp": "Netteté minimale"}
-        keys = ["sharp"] if self.planet else ["fwhm", "stars", "ecc", "bg"]
+        keys = ["sharp"] if self.planet else ["fwhm", "stars", "ecc", "bg", "glow"]
         for k in keys:
             form.addRow(labels[k], self.sb[k])
 
@@ -8701,6 +8769,8 @@ class MainWindow(QMainWindow):
                       "turbulence)", "ecc": "étoiles allongées (suivi, vent)",
                       "stars": "trop peu d'étoiles (nuages, buée)",
                       "bg": "fond de ciel élevé (voile, Lune, aube)",
+                      "glow": "lumière parasite ou obstacle (branche, toit, "
+                              "reflet, phare)",
                       "none": "aucune étoile mesurable",
                       "sharp": "netteté insuffisante"}
             msg += "\n" + "\n".join(
@@ -8761,7 +8831,7 @@ class MainWindow(QMainWindow):
                 w = csv.writer(f, delimiter=";")
                 w.writerow(["rang", "image", "fichier", "numero", "score",
                             "fwhm_px", "fwhm_arcsec", "excentricite",
-                            "etoiles", "fond", "bruit", "nettete", "statut",
+                            "etoiles", "fond", "lumiere_parasite", "bruit", "nettete", "statut",
                             "raisons"])
                 for i, it in enumerate(self.all_items(), 1):
                     path, frame = it.data(0, ROLE_SRC)
@@ -8776,7 +8846,7 @@ class MainWindow(QMainWindow):
                         i, src_name((path, frame)), path,
                         it.data(COL_NUM, ROLE_SORT) or "", num(sc, 1),
                         num(m.get("fwhm")), num(arc, 2), num(m.get("ecc")),
-                        m.get("stars", ""), num(m.get("bg"), 1),
+                        m.get("stars", ""), num(m.get("bg"), 1), num(m.get("glow"), 1),
                         num(m.get("noise"), 2), num(m.get("sharp"), 6),
                         "rejetée" if it.data(0, ROLE_REJ) else "gardée",
                         " ; ".join(it.data(0, ROLE_REASONS) or [])])

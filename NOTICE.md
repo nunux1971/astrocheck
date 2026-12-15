@@ -230,7 +230,7 @@ Le classement par score se prête bien au tri à la main : en partant du bas de 
 
 ### La présélection
 
-À la fin de l'analyse, AstroCheck rejette d'office les images qui s'écartent nettement du reste de la série. Elles apparaissent en **orange barré**, pour les distinguer des images que vous rejetez vous-même, en rouge. Une fenêtre résume combien d'images sont écartées et pour quelles raisons ; la colonne **Raison** indique pour chaque image pourquoi elle est écartée : flou, étoiles allongées, peu d'étoiles, fond élevé, aucune étoile ou netteté. Elle affiche « à la main » pour vos propres rejets, et « gardée (…) » quand vous avez récupéré une image présélectionnée. Survolez la raison pour voir le détail chiffré, et cliquez sur le titre de la colonne pour regrouper les images par raison.
+À la fin de l'analyse, AstroCheck rejette d'office les images qui s'écartent nettement du reste de la série. Elles apparaissent en **orange barré**, pour les distinguer des images que vous rejetez vous-même, en rouge. Une fenêtre résume combien d'images sont écartées et pour quelles raisons ; la colonne **Raison** indique pour chaque image pourquoi elle est écartée : flou, étoiles allongées, peu d'étoiles, fond élevé, lumière parasite, aucune étoile ou netteté. Elle affiche « à la main » pour vos propres rejets, et « gardée (…) » quand vous avez récupéré une image présélectionnée. Survolez la raison pour voir le détail chiffré, et cliquez sur le titre de la colonne pour regrouper les images par raison.
 
 La présélection n'est qu'une proposition. Parcourez les images orange et appuyez sur Espace pour garder celles qui vous conviennent. Rien n'est déplacé sur le disque tant que vous n'utilisez pas Tri ▸ Déplacer les fichiers rejetés.
 
@@ -244,9 +244,12 @@ La présélection n'est qu'une proposition. Parcourez les images orange et appuy
 | Étoiles : écart maximal | 3 × dispersion | elle a nettement moins d'étoiles que ses voisines |
 | Excentricité : écart maximal | 3 × dispersion | ses étoiles sont nettement plus allongées que d'habitude dans la série (jamais en dessous de 0,50) |
 | Fond de ciel : écart maximal | 3 × dispersion | son fond est nettement plus haut que celui des autres |
+| Lumière parasite : écart maximal | 3 × dispersion | une partie de son champ est nettement plus claire que le reste, et bien plus que d'habitude dans la série |
 | Netteté minimale (planétaire) | 70 % de la médiane | elle est nettement plus floue qu'une image typique |
 
 La dispersion est la variation normale d'une image à l'autre pendant la nuit. Un écart de 3 × dispersion repère les images vraiment anormales : un voile, un passage nuageux, une rafale de vent, un décrochage du suivi. Baissez la valeur pour une présélection plus sévère, montez-la pour être plus tolérant.
+
+**Lumière parasite.** Une branche ou un toit éclairés qui entrent dans le champ, un reflet, des phares ou une lampe voisine dessinent une grande tache claire, souvent floue, sur une partie de l'image. Le fond médian bouge peu et les étoiles restent fines, si bien que les autres critères ne la voient pas ; pire, le bord de la tache crée de fausses « étoiles », et l'image peut monter en tête du classement et devenir la référence. AstroCheck découpe donc la carte du fond de chaque image en une soixantaine de cases et mesure de combien le dixième le plus clair du champ dépasse le niveau médian. Le gradient de pollution lumineuse et la nébuleuse elle-même sont présents dans toutes les images de la série : seule une lueur qui n'apparaît que sur certaines poses est écartée. La raison indique où se trouve la tache (« lumière parasite (droite) »), et la mesure apparaît dans le graphique de la nuit et dans le fichier CSV.
 
 Comme les seuils sont relatifs à la série, ils s'adaptent à votre matériel et aux conditions de la nuit. Le bouton **Restaurer les valeurs par défaut** les remet à zéro.
 
@@ -254,7 +257,7 @@ Les images que vous avez rejetées ou gardées à la main ne sont jamais modifi�
 
 ### Enregistrer les mesures
 
-**Analyse ▸ Enregistrer les mesures (CSV)** crée un tableau avec le rang, le score et toutes les mesures de chaque image, ainsi que son statut et les raisons de la présélection. Il s'ouvre dans LibreOffice Calc ou Excel. Si l'en-tête FITS indique la taille des pixels (XPIXSZ) et la focale (FOCALLEN), la FWHM y figure aussi en secondes d'arc.
+**Analyse ▸ Enregistrer les mesures (CSV)** crée un tableau avec le rang, le score et toutes les mesures de chaque image, ainsi que son statut et les raisons de la présélection. Il s'ouvre dans LibreOffice Calc ou Excel. La colonne `lumiere_parasite` donne l'excès du fond dans le dixième le plus clair du champ. Si l'en-tête FITS indique la taille des pixels (XPIXSZ) et la focale (FOCALLEN), la FWHM y figure aussi en secondes d'arc.
 
 ## Graphique de la nuit
 
