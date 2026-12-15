@@ -936,12 +936,14 @@ def detect_trail(resid, noise):
             "line": (float(x0), float(y0), float(x1), float(y1))}
 
 
-def sky_irregularity(bgmap):
+def sky_irregularity(bgmap, rowflip=False):
     """Lumière parasite : de combien les zones les plus claires du fond (le
     dixième le plus clair du champ) dépassent son niveau médian, et où.
     Une branche ou un toit éclairés, un reflet, un phare, la buée qui diffuse
     une lumière voisine dessinent une grande tache claire que la médiane du
-    fond ne voit pas. Renvoie (excès, zone parmi ZONE_NAMES)."""
+    fond ne voit pas. rowflip : l'image s'affiche retournée (convention FITS,
+    1re ligne en bas), pour nommer la zone comme on la voit.
+    Renvoie (excès, zone parmi ZONE_NAMES)."""
     h, w = bgmap.shape
     ny = 6
     nx = max(6, int(round(ny * w / float(h))))
@@ -961,6 +963,8 @@ def sky_irregularity(bgmap):
     rr, cc = np.mgrid[0:ny, 0:nx]
     r = float((wgt * (rr + 0.5)).sum() / wgt.sum())
     c = float((wgt * (cc + 0.5)).sum() / wgt.sum())
+    if rowflip:
+        r = ny - r
     return excess, ZONE_NAMES[min(2, int(3 * r / ny))][min(2, int(3 * c / nx))]
 
 
@@ -986,7 +990,8 @@ def measure_data(data, header):
     noise = float(np.median(np.abs(s - np.median(s)))) * 1.4826
     noise = max(noise, 1e-3)
     bg = float(np.median(subsample(img)))
-    glow, glow_zone = sky_irregularity(bgmap)
+    glow, glow_zone = sky_irregularity(
+        bgmap, str(header.get("ROWORDER", "")).strip().upper() != "TOP-DOWN")
 
     sm = box3(resid_full)
     sm_noise = noise / 3.0
@@ -1162,6 +1167,24 @@ def reason_kind(reason):
     return "stars"
 
 
+def glow_limit(values, k, noise):
+    """Seuil de lumière parasite. Deux références : toute la série, et sa
+    moitié la plus propre, qui reste juste même quand la lueur touche la
+    majorité des poses ; le seuil le plus bas des deux est retenu. Une lueur
+    doit aussi dépasser deux fois le bruit : une série très régulière n'écarte
+    pas un léger gradient. Renvoie (seuil, médiane de la série)."""
+    v = np.sort(np.array([x for x in values if x is not None], dtype=float))
+    if len(v) < 4:
+        return None, (float(np.median(v)) if len(v) else None)
+    floor = max(2.0 * noise, 1e-6)
+
+    def lim(sub):
+        med = float(np.median(sub))
+        sd = max(1.4826 * float(np.median(np.abs(sub - med))), 0.25 * noise)
+        return max(med + k * sd, med + floor)
+    return min(lim(v), lim(v[: (len(v) + 1) // 2])), float(np.median(v))
+
+
 def preselect_limits(measures, crit):
     """Médianes et seuils de la présélection pour une série.
     Renvoie {"mode": ..., mesure: (médiane, seuil, sens)} ; sens = +1 si
@@ -1184,11 +1207,7 @@ def preselect_limits(measures, crit):
         sd_s = max(sd_s, 0.03 * med_s)
         med_e, sd_e = spread((m["ecc"] for m in ms), 0.03)
         med_b, sd_b = spread((m["bg"] for m in ms), 0.5 * med_n)
-        med_g, sd_g = spread((m.get("glow") for m in ms), 0.5 * med_n)
-        # une lueur doit aussi dépasser nettement le bruit (deux fois) pour
-        # compter : une série très régulière n'écarte pas un léger gradient
-        lim_g = max(med_g + crit.get("glow", 3.0) * sd_g, med_g + 2.0 * med_n) \
-            if med_g is not None else None
+        lim_g, med_g = glow_limit([m.get("glow") for m in ms], crit.get("glow", 3.0), med_n)
         return {
             "mode": "stars",
             "fwhm": (med_f, crit["fwhm"] * med_f if med_f else None, +1),
