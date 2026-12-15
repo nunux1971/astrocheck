@@ -18,6 +18,8 @@ AstroCheck — contrôle et tri des nuits d'astrophotographie
   courbure de champ)
 - Reconnaissance des darks, flats et offsets, vérification de leur cohérence
   avec les brutes, export en structure Siril avec script de prétraitement
+- Gestionnaire de cadrages : préparation sur l'image du ciel DSS2, mosaïques,
+  comparaison des séances au cadrage enregistré (ASTAP)
 - Empilement complet des brutes gardées avec drizzle (bayer ou mono),
   rejet des pixels aberrants et calibration par les darks et flats
 - Rangement des fichiers rejetés dans « rejetes » (ou suppression)
@@ -65,7 +67,7 @@ from PyQt6.QtWidgets import (
     QTreeWidget, QTreeWidgetItem, QHeaderView, QDialog, QDialogButtonBox,
     QFormLayout, QDoubleSpinBox, QRadioButton, QLineEdit, QPushButton,
     QGroupBox, QHBoxLayout, QDockWidget, QToolTip, QTabBar, QMenu, QSlider, QProgressBar,
-    QTableWidget, QTableWidgetItem,
+    QTableWidget, QTableWidgetItem, QTabWidget,
 )
 
 APP_NAME = "AstroCheck"
@@ -3529,6 +3531,495 @@ def read_solution(kind, path, solved):
 
 
 # ----------------------------------------------------------------------------
+# Cadrages : préparation, mosaïques, comparaison avec les séances
+# ----------------------------------------------------------------------------
+#
+# Un cadrage est un champ d'instrument posé sur le ciel : centre (RA, DEC),
+# angle de position (convention ASTAP, celle de l'aperçu d'empilement :
+# direction du nord dans l'image, comptée depuis le haut vers l'est) et,
+# s'il y a lieu, une mosaïque de panneaux qui se recouvrent. Les cadrages sont
+# gardés dans ~/.config/astrocheck/cadrages.json, avec l'historique des séances
+# comparées à chacun.
+
+# code -> (nom, focale mm, largeur px, hauteur px, pixel µm)
+FRAMING_RIGS = OrderedDict([
+    ("dtele", ("Dwarf 3 TELE", 150.0, 3840, 2160, 2.0)),
+    ("dwide", ("Dwarf 3 WIDE", 6.7, 1920, 1080, 2.9)),
+    ("n200", ("TS 200/800 + ASI294", 800.0, 4144, 2822, 4.63)),
+    ("o85", ("Omegon 85 + ASI294", 469.0, 4144, 2822, 4.63)),
+    ("a60z", ("Askar 60F + ASI294", 408.0, 4144, 2822, 4.63)),
+    ("a60c", ("Askar 60F + Canon", 408.0, 4272, 2848, 5.2)),
+    ("o85c", ("Omegon 85 + Canon", 469.0, 4272, 2848, 5.2)),
+])
+SKY_SURVEY = "CDS/P/DSS2/color"
+HIPS2FITS_URLS = ("https://alasky.cds.unistra.fr/hips-image-services/hips2fits",
+                  "https://alaskybis.cds.unistra.fr/hips-image-services/hips2fits")
+SESAME_URLS = ("https://cds.unistra.fr/cgi-bin/nph-sesame/-oI/A?",
+               "https://vizier.cfa.harvard.edu/viz-bin/nph-sesame/-oI/A?")
+SKY_MAX_PX = 1600          # côté maximal d'une image du ciel téléchargée
+FRAMING_OK = 0.97          # recouvrement au-delà duquel le cadrage est retrouvé
+FRAMING_NEAR = 0.85
+
+
+def rig_instrument(code):
+    """Instrument d'un code de FRAMING_RIGS, sous la forme gardée dans un cadrage."""
+    nom, focale, w, h, pix = FRAMING_RIGS[code]
+    return {"code": code, "nom": nom, "focale": focale, "pixel": pix,
+            "largeur": w, "hauteur": h}
+
+
+def instrument_scale(inst):
+    """Échantillonnage (″/px) d'un instrument."""
+    return 206.265 * float(inst["pixel"]) / float(inst["focale"])
+
+
+def instrument_fov(inst):
+    """Champ (largeur, hauteur) en degrés."""
+    s = instrument_scale(inst) / 3600.0
+    return s * int(inst["largeur"]), s * int(inst["hauteur"])
+
+
+def framing_wcs(ra, dec, angle, scale, w, h):
+    """Solution WCS (TAN, non miroir) d'un champ centré en (ra, dec), d'angle
+    de position angle (°), d'échelle scale (″/px), de w × h pixels."""
+    s = scale / 3600.0
+    t = np.radians(angle)
+    c, sn = np.cos(t), np.sin(t)
+    return {"crval": (float(ra) % 360.0, float(dec)), "crpix": ((w + 1) / 2.0, (h + 1) / 2.0),
+            "cd": np.array([[-c * s, -sn * s], [-sn * s, c * s]], dtype=np.float64)}
+
+
+def north_angle(w, ra, dec):
+    """Angle de position (°) au point (ra, dec) d'une solution : direction du
+    nord dans l'image, depuis le haut vers l'est (convention ASTAP)."""
+    eps = 1.0 / 60.0
+    x0, y0 = wcs_world_to_pix(w, ra, dec)
+    x1, y1 = wcs_world_to_pix(w, ra, min(89.999, dec + eps))
+    if dec + eps > 89.999:
+        x1, y1 = wcs_world_to_pix(w, ra, dec - eps)
+        x1, y1 = 2 * x0 - x1, 2 * y0 - y1
+    return float(np.degrees(np.arctan2(-(x1 - x0), y1 - y0)))
+
+
+def norm_angle(a):
+    """Angle ramené dans ]−180, 180]."""
+    a = (float(a) + 180.0) % 360.0 - 180.0
+    return 180.0 if a == -180.0 else a
+
+
+def angular_sep(ra1, dec1, ra2, dec2):
+    """Distance angulaire (°) entre deux points du ciel."""
+    r1, d1, r2, d2 = (np.radians(v) for v in (ra1, dec1, ra2, dec2))
+    a = np.sin((d2 - d1) / 2) ** 2 + np.cos(d1) * np.cos(d2) * np.sin((r2 - r1) / 2) ** 2
+    return float(np.degrees(2 * np.arcsin(min(1.0, np.sqrt(a)))))
+
+
+def gnomonic(ra0, dec0, ra, dec):
+    """Coordonnées (ξ vers l'est, η vers le nord), en degrés, sur le plan
+    tangent au ciel en (ra0, dec0)."""
+    a, d = np.radians(np.asarray(ra, float)), np.radians(np.asarray(dec, float))
+    a0, d0 = np.radians(ra0), np.radians(dec0)
+    cosc = np.sin(d0) * np.sin(d) + np.cos(d0) * np.cos(d) * np.cos(a - a0)
+    xi = np.cos(d) * np.sin(a - a0) / cosc
+    eta = (np.cos(d0) * np.sin(d) - np.sin(d0) * np.cos(d) * np.cos(a - a0)) / cosc
+    return np.degrees(xi), np.degrees(eta)
+
+
+def field_corners(ra, dec, angle, inst):
+    """Coins (RA, DEC) d'un champ : bas gauche, bas droite, haut droite, haut
+    gauche (le haut de l'image est le côté 2 → 3)."""
+    w, h = int(inst["largeur"]), int(inst["hauteur"])
+    fw = framing_wcs(ra, dec, angle, instrument_scale(inst), w, h)
+    xs = np.array([0.5, w + 0.5, w + 0.5, 0.5])
+    ys = np.array([0.5, 0.5, h + 0.5, h + 0.5])
+    r, d = wcs_pix_to_world(fw, xs, ys)
+    return np.column_stack([r, d])
+
+
+def wcs_corners(w, shape):
+    """Coins (RA, DEC) d'une image résolue (shape : hauteur, largeur), même ordre."""
+    h, wid = shape
+    xs = np.array([0.5, wid + 0.5, wid + 0.5, 0.5])
+    ys = np.array([0.5, 0.5, h + 0.5, h + 0.5])
+    r, d = wcs_pix_to_world(w, xs, ys)
+    return np.column_stack([r, d])
+
+
+def panel_key(c, r):
+    """Nom d'un panneau : rangée en lettre (A en haut), colonne en chiffre."""
+    return f"{chr(ord('A') + r)}{c + 1}"
+
+
+def mosaic_panels(fm):
+    """Panneaux d'un cadrage : [{"cle", "c", "r", "ra", "dec", "angle"}], dans
+    l'ordre de lecture. Un cadrage simple a un seul panneau, « A1 »."""
+    inst = fm["instrument"]
+    w, h = int(inst["largeur"]), int(inst["hauteur"])
+    mos = fm.get("mosaique") or {}
+    nc, nr = max(1, int(mos.get("colonnes", 1))), max(1, int(mos.get("lignes", 1)))
+    ov = min(0.9, max(0.0, float(mos.get("recouvrement", 15)) / 100.0))
+    fw = framing_wcs(fm["ra"], fm["dec"], fm.get("angle", 0.0), instrument_scale(inst), w, h)
+    out = []
+    for r in range(nr):
+        for c in range(nc):
+            dx = (c - (nc - 1) / 2.0) * w * (1.0 - ov)
+            dy = ((nr - 1) / 2.0 - r) * h * (1.0 - ov)
+            ra, dec = wcs_pix_to_world(fw, fw["crpix"][0] + dx, fw["crpix"][1] + dy)
+            ra, dec = float(ra), float(dec)
+            ang = north_angle(fw, ra, dec) if (nc > 1 or nr > 1) else float(fm.get("angle", 0.0))
+            out.append({"cle": panel_key(c, r), "c": c, "r": r, "ra": ra, "dec": dec,
+                        "angle": norm_angle(ang)})
+    return out
+
+
+def mosaic_size(fm):
+    """Étendue totale (largeur, hauteur) en degrés d'un cadrage et de sa mosaïque."""
+    fw, fh = instrument_fov(fm["instrument"])
+    mos = fm.get("mosaique") or {}
+    nc, nr = max(1, int(mos.get("colonnes", 1))), max(1, int(mos.get("lignes", 1)))
+    ov = min(0.9, max(0.0, float(mos.get("recouvrement", 15)) / 100.0))
+    return fw * (nc - (nc - 1) * ov), fh * (nr - (nr - 1) * ov)
+
+
+def _ccw(p):
+    a = np.sum(p[:, 0] * np.roll(p[:, 1], -1) - np.roll(p[:, 0], -1) * p[:, 1])
+    return p if a >= 0 else p[::-1]
+
+
+def overlap_fraction(poly_a, poly_b):
+    """Part de la surface du champ A (coins RA, DEC) couverte par le champ B."""
+    ra0, dec0 = float(np.mean(poly_a[:, 0])), float(np.mean(poly_a[:, 1]))
+    if np.ptp(poly_a[:, 0]) > 180:                 # champ à cheval sur RA = 0
+        ra0 = float(np.degrees(np.arctan2(np.mean(np.sin(np.radians(poly_a[:, 0]))),
+                                          np.mean(np.cos(np.radians(poly_a[:, 0]))))) % 360.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        a = np.column_stack(gnomonic(ra0, dec0, poly_a[:, 0], poly_a[:, 1]))
+        b = np.column_stack(gnomonic(ra0, dec0, poly_b[:, 0], poly_b[:, 1]))
+    if not (np.isfinite(a).all() and np.isfinite(b).all()):
+        return 0.0
+    a, b = _ccw(a), _ccw(b)
+    area = polygon_area(a)
+    if area <= 0:
+        return 0.0
+    inter = clip_convex(a, b)
+    return float(min(1.0, polygon_area(inter) / area)) if len(inter) >= 3 else 0.0
+
+
+def compare_framing(fm, w, shape, factor=1.0):
+    """Compare une image résolue (solution w, image de shape = (h, l) pixels,
+    réduite d'un facteur factor par rapport aux brutes) à un cadrage : panneau
+    le plus proche, décalage, rotation, recouvrement, échelle."""
+    s = wcs_summary(w, shape, factor)
+    panels = mosaic_panels(fm)
+    best = min(panels, key=lambda p: angular_sep(p["ra"], p["dec"], s["ra"], s["dec"]))
+    sep = angular_sep(best["ra"], best["dec"], s["ra"], s["dec"])
+    xi, eta = gnomonic(best["ra"], best["dec"], s["ra"], s["dec"])
+    rot = norm_angle(s["angle"] - best["angle"])
+    rot180 = norm_angle(rot) if abs(rot) <= 90 else norm_angle(rot - 180.0)
+    planned = field_corners(best["ra"], best["dec"], best["angle"], fm["instrument"])
+    actual = wcs_corners(w, shape)
+    pw, ph = instrument_fov(fm["instrument"])
+    return {"panneau": best["cle"], "panel": best, "multi": len(panels) > 1,
+            "ra": s["ra"], "dec": s["dec"], "angle": s["angle"], "fov": s["fov"],
+            "miroir": s["mirrored"], "ech": s["scale_file"],
+            "sep": sep * 60.0, "est": float(xi) * 60.0, "nord": float(eta) * 60.0,
+            "rot": rot, "rot180": rot180, "retourne": abs(rot) > 90,
+            "champ": sep / max(1e-9, min(pw, ph)),
+            "recouvrement": overlap_fraction(planned, actual),
+            "rapport_champ": (s["fov"][0] * s["fov"][1]) / max(1e-12, pw * ph),
+            "coins": actual}
+
+
+def fr_signed(x, nd=1):
+    return ("+" if x > 0 else "−" if x < 0 else "") + fr(abs(x), nd)
+
+
+def ra_hms(ra):
+    """« 05h 35m 17,3s »."""
+    t = round((ra % 360.0) / 15.0 * 36000.0) % 864000      # dixièmes de seconde
+    h, rest = divmod(t, 36000)
+    m, s = divmod(rest, 600)
+    return f"{h:02d}h {m:02d}m {s / 10.0:04.1f}s".replace(".", ",")
+
+
+def dec_dms(dec):
+    """« −05° 23′ 28″ »."""
+    t = int(round(abs(dec) * 3600.0))
+    d, rest = divmod(t, 3600)
+    m, s = divmod(rest, 60)
+    return f"{'−' if dec < 0 else '+'}{d:02d}° {m:02d}′ {s:02d}″"
+
+
+def parse_ra(text):
+    """Ascension droite saisie : heures (« 5 35 17 », « 05h35m17s », « 5.588 »)
+    ou degrés (« 83.82° », ou un nombre décimal supérieur à 24). None si illisible."""
+    t = str(text or "").strip().replace(",", ".")
+    if not t:
+        return None
+    if "°" in t or t.lower().endswith("d"):
+        v = parse_angle(t.replace("°", " ").rstrip("dD"))
+    else:
+        nums = re.findall(r"\d+(?:\.\d+)?", t)
+        if len(nums) == 1 and re.fullmatch(r"\s*\d+(?:\.\d+)?\s*", t):
+            v = float(nums[0]) * (1.0 if float(nums[0]) > 24 else 15.0)   # degrés, ou heures
+        else:
+            v = parse_angle(t, hours=True)
+    return None if v is None or not (0 <= v <= 360) else v % 360.0
+
+
+def parse_dec(text):
+    """Déclinaison saisie (« −5 23 28 », « -05:23:28 », « −5.39 »). None si illisible."""
+    t = str(text or "").strip().replace("−", "-").replace("–", "-").replace(",", ".")
+    v = parse_angle(t.replace("°", " ").replace("′", " ").replace("″", " ")
+                    .replace("'", " ").replace('"', " ")) if t else None
+    return None if v is None or abs(v) > 90 else v
+
+
+def framing_title(fm):
+    mos = fm.get("mosaique") or {}
+    nc, nr = int(mos.get("colonnes", 1)), int(mos.get("lignes", 1))
+    t = f"{fm.get('cible') or 'Sans nom'} · {fm['instrument'].get('nom', '?')}"
+    return t + (f" · mosaïque {nc} × {nr}" if nc * nr > 1 else "")
+
+
+def new_framing(cible, ra, dec, inst, angle=0.0, origine="plan"):
+    now = datetime.now().isoformat(timespec="seconds")
+    return {"id": uuid.uuid4().hex[:12], "cible": cible or "", "ra": float(ra) % 360.0,
+            "dec": float(dec), "angle": norm_angle(angle), "instrument": dict(inst),
+            "mosaique": {"colonnes": 1, "lignes": 1, "recouvrement": 15, "faits": []},
+            "notes": "", "origine": origine, "cree": now, "modifie": now, "seances": []}
+
+
+def framings_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, APP_ID, "cadrages.json")
+
+
+def load_framings(path=None):
+    """Cadrages enregistrés ([] si aucun ou fichier illisible)."""
+    try:
+        with open(path or framings_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    out = []
+    for fr_ in data.get("cadrages", []) if isinstance(data, dict) else []:
+        try:
+            float(fr_["ra"]), float(fr_["dec"])
+            inst = fr_["instrument"]
+            float(inst["focale"]), float(inst["pixel"]), int(inst["largeur"]), int(inst["hauteur"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        fr_.setdefault("mosaique", {"colonnes": 1, "lignes": 1, "recouvrement": 15, "faits": []})
+        fr_["mosaique"].setdefault("faits", [])
+        fr_.setdefault("seances", [])
+        fr_.setdefault("id", uuid.uuid4().hex[:12])
+        out.append(fr_)
+    return out
+
+
+def save_framings(framings, path=None):
+    """Enregistre les cadrages (écriture dans un fichier temporaire, puis
+    remplacement : un arrêt brutal ne laisse pas un fichier à moitié écrit)."""
+    path = path or framings_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"version": 1, "cadrages": framings}, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def framing_for_target(framings, name, ra=None, dec=None):
+    """Cadrages triés du plus probable au moins probable pour une cible : même
+    nom d'abord, puis du plus proche au plus lointain sur le ciel."""
+    key = norm_name(name) if name else ""
+
+    def rank(f):
+        same = bool(key) and norm_name(f.get("cible")) == key
+        dist = angular_sep(f["ra"], f["dec"], ra, dec) if ra is not None and dec is not None else 999.0
+        return (0 if same else 1, dist)
+    return sorted(framings, key=rank)
+
+
+def framing_from_solution(w, shape, factor, header, cible):
+    """Cadrage tiré d'une image résolue : centre, angle et champ réels."""
+    s = wcs_summary(w, shape, factor)
+    hgt, wid = int(round(shape[0] * factor)), int(round(shape[1] * factor))
+    try:
+        pix = float(header.get("XPIXSZ") or header.get("PIXSIZE1") or 0)
+    except (TypeError, ValueError):
+        pix = 0.0
+    pix = pix if pix > 0 else 3.76
+    code = rig_of({"camera": header.get("CAMERA") or header.get("INSTRUME") or "",
+                   "focal": header.get("FOCALLEN") or header.get("FOCAL")})
+    nom = FRAMING_RIGS[code][0] if code in FRAMING_RIGS else (
+        str(header.get("TELESCOP") or header.get("INSTRUME") or "").strip() or "Instrument de la séance")
+    inst = {"code": code or "", "nom": nom, "focale": round(206.265 * pix / s["scale_file"], 2),
+            "pixel": pix, "largeur": wid, "hauteur": hgt}
+    return new_framing(cible, s["ra"], s["dec"], inst, s["angle"], origine="séance")
+
+
+def framing_report(fm, cmp):
+    """Phrases qui expliquent l'écart entre une séance et son cadrage."""
+    lines = []
+    panel = f" (panneau {cmp['panneau']})" if cmp["multi"] else ""
+    rec = cmp["recouvrement"]
+    verdict = ("Cadrage retrouvé" if rec >= FRAMING_OK and abs(cmp["rot180"]) < 1.5
+               else "Cadrage proche" if rec >= FRAMING_NEAR else "Cadrage à reprendre")
+    lines.append(f"{verdict}{panel} : {fr(100 * rec, 0)} % du champ prévu est couvert.")
+    if cmp["sep"] >= 0.05:
+        dirs = []
+        if abs(cmp["est"]) >= 0.05:
+            dirs.append(f"{fr(abs(cmp['est']), 1)}′ vers {'l’est' if cmp['est'] > 0 else 'l’ouest'}")
+        if abs(cmp["nord"]) >= 0.05:
+            dirs.append(f"{fr(abs(cmp['nord']), 1)}′ vers le {'nord' if cmp['nord'] > 0 else 'sud'}")
+        lines.append(f"Centre décalé de {fr(cmp['sep'], 1)}′ ({fr(100 * cmp['champ'], 0)} % du "
+                     f"petit côté du champ) : " + " et ".join(dirs) + ".")
+    else:
+        lines.append("Centre au même endroit.")
+    p = cmp["panel"]
+    if cmp["retourne"] and abs(cmp["rot180"]) < 5:
+        lines.append(f"Caméra retournée de 180° (angle {fr(cmp['angle'], 1)}° au lieu de "
+                     f"{fr(p['angle'], 1)}°) : même champ, image à l'envers.")
+    elif abs(cmp["rot"]) >= 0.2:
+        lines.append(f"Rotation : angle de position {fr(cmp['angle'], 1)}° au lieu de "
+                     f"{fr(p['angle'], 1)}° ({fr_signed(cmp['rot'], 1)}°).")
+    else:
+        lines.append("Même orientation.")
+    if abs(cmp["rapport_champ"] - 1.0) > 0.1:
+        lines.append(f"Champ {fr(cmp['rapport_champ'], 2)} fois celui du cadrage : "
+                     "instrument, binning ou recadrage différents ?")
+    lines.append(f"Pour revenir au cadrage : viser RA {ra_hms(p['ra'])}, DEC {dec_dms(p['dec'])}, "
+                 f"angle {fr(p['angle'], 1)}° (convention ASTAP).")
+    return lines
+
+
+def session_record(cmp, night, folder):
+    """Ligne d'historique d'un cadrage pour une séance comparée."""
+    return {"nuit": night.isoformat() if hasattr(night, "isoformat") else (night or ""),
+            "dossier": folder or "", "panneau": cmp["panneau"],
+            "ra": round(cmp["ra"], 6), "dec": round(cmp["dec"], 6),
+            "angle": round(cmp["angle"], 2), "decalage": round(cmp["sep"], 2),
+            "rotation": round(cmp["rot"], 2), "recouvrement": round(cmp["recouvrement"], 4),
+            "coins": np.round(np.asarray(cmp["coins"], float), 6).tolist(),
+            "compare": datetime.now().isoformat(timespec="seconds")}
+
+
+def framing_text(fm):
+    """Coordonnées à saisir dans l'ASIAIR ou l'application du Dwarf."""
+    inst = fm["instrument"]
+    fw, fh = instrument_fov(inst)
+    sw, sh = mosaic_size(fm)
+    out = [framing_title(fm),
+           f"Champ : {fr(fw, 2)}° × {fr(fh, 2)}° ({fr(instrument_scale(inst), 2)}″/px)"
+           + (f", mosaïque {fr(sw, 2)}° × {fr(sh, 2)}°" if len(mosaic_panels(fm)) > 1 else ""),
+           f"Centre : RA {ra_hms(fm['ra'])}  DEC {dec_dms(fm['dec'])}  "
+           f"angle {fr(fm.get('angle', 0.0), 1)}° (convention ASTAP)"]
+    panels = mosaic_panels(fm)
+    if len(panels) > 1:
+        done = set((fm.get("mosaique") or {}).get("faits", []))
+        out.append(f"Recouvrement entre panneaux : {fr((fm.get('mosaique') or {}).get('recouvrement', 15), 0)} %")
+        for p in panels:
+            out.append(f"  {p['cle']} : RA {ra_hms(p['ra'])}  DEC {dec_dms(p['dec'])}  "
+                       f"angle {fr(p['angle'], 1)}°" + ("  ✓ fait" if p["cle"] in done else ""))
+    return "\n".join(out)
+
+
+# --- services du CDS (Strasbourg) : nom → coordonnées, image du ciel ---------
+
+def sesame_resolve(name, timeout=10):
+    """Coordonnées J2000 (degrés) d'un objet par son nom (M 42, NGC 7380,
+    Sh2-129…), par le service Sesame du CDS. Lève ValueError si le nom
+    est inconnu, OSError sans connexion."""
+    q = urllib.parse.quote(str(name).strip())
+    last = None
+    for base in SESAME_URLS:
+        try:
+            with urllib.request.urlopen(base + q, timeout=timeout) as r:
+                txt = r.read().decode("utf-8", "replace")
+        except (OSError, urllib.error.URLError) as e:
+            last = e
+            continue
+        m = re.search(r"^%J\s+([\d.]+)\s+([+-]?[\d.]+)", txt, re.M)
+        if m:
+            return float(m.group(1)), float(m.group(2))
+        raise ValueError(f"« {name} » inconnu du CDS")
+    raise OSError(f"service de noms injoignable ({last})")
+
+
+def sky_cache_dir():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(base, APP_ID, "ciel")
+
+
+def sky_key(ra, dec, fov, w, h):
+    return f"{ra:.4f}_{dec:+.4f}_{fov:.4f}_{w}x{h}"
+
+
+def sky_cutout(ra, dec, fov, w, h, timeout=40):
+    """Image JPEG du relevé DSS2 couleur (hips2fits du CDS), projection TAN,
+    nord en haut et est à gauche ; fov : largeur du champ en degrés. Gardée
+    en cache : une vue déjà vue s'affiche sans connexion."""
+    path = os.path.join(sky_cache_dir(), sky_key(ra, dec, fov, w, h) + ".jpg")
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        pass
+    q = urllib.parse.urlencode({"hips": SKY_SURVEY, "width": int(w), "height": int(h),
+                                "fov": f"{fov:.6f}", "projection": "TAN", "coordsys": "icrs",
+                                "ra": f"{ra:.6f}", "dec": f"{dec:.6f}", "rotation_angle": 0,
+                                "format": "jpg"})
+    last = None
+    for base in HIPS2FITS_URLS:
+        try:
+            with urllib.request.urlopen(f"{base}?{q}", timeout=timeout) as r:
+                data = r.read()
+        except (OSError, urllib.error.URLError) as e:
+            last = e
+            continue
+        if data[:2] != b"\xff\xd8":
+            last = ValueError("réponse inattendue du service")
+            continue
+        try:
+            os.makedirs(sky_cache_dir(), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+        except OSError:
+            pass
+        return data
+    raise OSError(f"image du ciel indisponible ({last})")
+
+
+def sky_cached_near(ra, dec, fov):
+    """Image en cache qui couvre le mieux une vue (hors connexion) :
+    (octets, ra, dec, fov, w, h) ou None."""
+    best = None
+    try:
+        names = os.listdir(sky_cache_dir())
+    except OSError:
+        return None
+    for n in names:
+        m = re.match(r"([\d.]+)_([+-][\d.]+)_([\d.]+)_(\d+)x(\d+)\.jpg$", n)
+        if not m:
+            continue
+        r, d, f, w, h = float(m[1]), float(m[2]), float(m[3]), int(m[4]), int(m[5])
+        sep = angular_sep(r, d, ra, dec)
+        if sep > f / 2 or not (fov / 4 <= f <= fov * 4):
+            continue
+        score = sep / f + abs(np.log(f / fov))
+        if best is None or score < best[0]:
+            best = (score, n, r, d, f, w, h)
+    if not best:
+        return None
+    try:
+        with open(os.path.join(sky_cache_dir(), best[1]), "rb") as fh:
+            return (fh.read(),) + best[2:]
+    except OSError:
+        return None
+
+
+# ----------------------------------------------------------------------------
 # Bande étroite : Ha et OIII à partir d'un empilement couleur
 # ----------------------------------------------------------------------------
 
@@ -5700,6 +6191,880 @@ class LuckyDialog(QDialog):
         self.parent().publish_dialog(image=png, solve=False, prise_le=quand)
 
 
+# ----------------------------------------------------------------------------
+# Cadrages : carte du ciel et gestionnaire
+# ----------------------------------------------------------------------------
+
+class SkySignals(QObject):
+    loaded = pyqtSignal(object, object, object)     # clé, octets JPEG, erreur
+
+
+class SkyView(QWidget):
+    """Carte du ciel en projection gnomonique, nord en haut et est à gauche :
+    image DSS2 couleur (si permise), grille RA/DEC, champs des cadrages et
+    contours des séances. On déplace le cadrage modifiable en le faisant
+    glisser, on le tourne avec Ctrl + molette (Ctrl + Maj : au dixième de
+    degré), on zoome avec la molette, on se déplace dans le ciel au clic droit
+    ou en glissant hors du cadrage."""
+    framingMoved = pyqtSignal(float, float)          # nouveau centre
+    framingRotated = pyqtSignal(float)               # nouvel angle
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumSize(480, 340)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.ra, self.dec, self.fov = 83.82, -5.39, 5.0
+        self.framing = None           # cadrage modifiable
+        self.highlight = None         # panneau mis en avant (clé)
+        self.others = []              # [(coins RA/DEC, couleur, légende)]
+        self.sky = None               # (QImage, ra, dec, fov, w, h)
+        self.online = True
+        self.status = ""
+        self._drag = None
+        self._want = None
+        self._have = None
+        self._signals = SkySignals()
+        self._signals.loaded.connect(self._on_loaded)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(450)
+        self._timer.timeout.connect(self._fetch)
+
+    # -- projection
+    def view_wcs(self):
+        w, h = max(1, self.width()), max(1, self.height())
+        s = self.fov / w
+        return {"crval": (self.ra % 360.0, self.dec), "crpix": (w / 2.0 + 0.5, h / 2.0 + 0.5),
+                "cd": np.array([[-s, 0.0], [0.0, s]], dtype=np.float64)}
+
+    def to_screen(self, ra, dec, vw=None):
+        vw = vw or self.view_wcs()
+        x, y = wcs_world_to_pix(vw, ra, dec)
+        return np.asarray(x) - 0.5, self.height() - (np.asarray(y) - 0.5)
+
+    def to_world(self, x, y, vw=None):
+        vw = vw or self.view_wcs()
+        r, d = wcs_pix_to_world(vw, x + 0.5, self.height() - y + 0.5)
+        return float(r), float(d)
+
+    # -- contenu
+    def set_view(self, ra, dec, fov=None):
+        self.ra, self.dec = float(ra) % 360.0, float(np.clip(dec, -89.9, 89.9))
+        if fov:
+            self.fov = float(np.clip(fov, 0.05, 100.0))
+        self.request_sky()
+        self.update()
+
+    def fit(self, fm=None, extra=None):
+        """Centre la vue sur un cadrage (et les contours en plus), avec de la marge."""
+        fm = fm or self.framing
+        if not fm:
+            return
+        sw, sh = mosaic_size(fm)
+        span = max(sw, sh * max(1, self.width()) / max(1, self.height()))
+        for corners, _c, _l in (extra or []):
+            sep = max(angular_sep(fm["ra"], fm["dec"], r, d) for r, d in corners)
+            span = max(span, 2 * sep)
+        self.set_view(fm["ra"], fm["dec"], span * 1.6)
+
+    def set_framing(self, fm, fit=False):
+        self.framing = fm
+        if fit:
+            self.fit()
+        self.update()
+
+    def set_online(self, on):
+        self.online = bool(on)
+        if not on:
+            self.sky, self.status = None, "Image du ciel désactivée : grille RA/DEC seule."
+        self.request_sky()
+        self.update()
+
+    # -- image du ciel (en arrière-plan)
+    def request_sky(self):
+        if self.online:
+            self._timer.start()
+
+    def _fetch(self):
+        w, h = self.width(), self.height()
+        k = min(1.0, SKY_MAX_PX / float(max(w, h)))
+        pw, ph = max(64, int(w * k)), max(64, int(h * k))
+        fov = self.fov * max(w, h) / float(w)            # hips2fits : plus grand côté
+        key = (round(self.ra, 4), round(self.dec, 4), round(fov, 4), pw, ph)
+        if key == self._have or key == self._want:
+            return
+        self._want = key
+        self.status = "Téléchargement de l'image du ciel (DSS2, CDS)…"
+        self.update()
+        sig = self._signals
+
+        def run():
+            try:
+                sig.loaded.emit(key, sky_cutout(*key), None)
+            except Exception as e:   # noqa: BLE001
+                sig.loaded.emit(key, None, str(e))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_loaded(self, key, data, err):
+        try:
+            self._show_loaded(key, data)
+        except RuntimeError:          # fenêtre fermée pendant le téléchargement
+            pass
+
+    def _show_loaded(self, key, data):
+        if not self.online:
+            return
+        ra, dec, fov, pw, ph = key
+        wfov = fov * pw / float(max(pw, ph))             # largeur du champ de l'image
+        if data is None:
+            near = sky_cached_near(self.ra, self.dec, self.fov)
+            if near:
+                data, ra, dec, f2, pw, ph = near
+                wfov = f2 * pw / float(max(pw, ph))
+                self.status = "Hors connexion : image du ciel tirée du cache."
+            else:
+                if key == self._want:
+                    self.status = ("Image du ciel indisponible (pas de connexion ?) : "
+                                   "la grille RA/DEC et les champs restent justes.")
+                    self.update()
+                return
+        elif key == self._want:
+            self.status = ""
+        img = QImage()
+        if img.loadFromData(data):
+            self.sky = (img, ra, dec, wfov, pw, ph)
+            if key == self._want:
+                self._have = key
+        self.update()
+
+    # -- dessin
+    def _poly(self, corners, vw):
+        x, y = self.to_screen(corners[:, 0], corners[:, 1], vw)
+        if not (np.isfinite(x).all() and np.isfinite(y).all()):
+            return None
+        return QPolygonF([QPointF(float(a), float(b)) for a, b in zip(x, y)])
+
+    def panel_polys(self, vw=None):
+        vw = vw or self.view_wcs()
+        out = []
+        if self.framing:
+            for p in mosaic_panels(self.framing):
+                poly = self._poly(field_corners(p["ra"], p["dec"], p["angle"],
+                                                self.framing["instrument"]), vw)
+                if poly is not None:
+                    out.append((p, poly))
+        return out
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), QColor(8, 10, 18))
+        vw = self.view_wcs()
+        w, h = self.width(), self.height()
+        if self.sky and self.online:
+            img, ra, dec, f, _pw, _ph = self.sky
+            cx, cy = self.to_screen(ra, dec, vw)
+            if np.isfinite(cx) and np.isfinite(cy):
+                dw = f * w / self.fov
+                dh = dw * img.height() / float(img.width())
+                p.drawImage(QRectF(float(cx) - dw / 2, float(cy) - dh / 2, dw, dh), img)
+        # grille RA/DEC
+        p.setPen(QPen(QColor(110, 160, 220, 90), 1))
+        font = p.font()
+        font.setPixelSize(11)
+        p.setFont(font)
+        try:
+            lines = grid_lines(vw, (h, w))
+        except Exception:   # noqa: BLE001
+            lines = []
+        for kind, val, pts in lines:
+            prev, label = None, None
+            for x, y in pts:
+                if not (np.isfinite(x) and np.isfinite(y)) or not (-w < x < 2 * w and -h < y < 2 * h):
+                    prev = None
+                    continue
+                sx, sy = x - 0.5, h - (y - 0.5)
+                if prev is not None:
+                    p.drawLine(QPointF(*prev), QPointF(sx, sy))
+                if label is None and 4 < sx < w - 70 and 14 < sy < h - 20:
+                    label = (sx, sy)
+                prev = (sx, sy)
+            if label:
+                p.setPen(QColor(150, 190, 240, 170))
+                p.drawText(QPointF(label[0] + 3, label[1] - 3),
+                           dec_text(val) if kind == "dec" else ra_text(val).rsplit(" ", 1)[0])
+                p.setPen(QPen(QColor(110, 160, 220, 90), 1))
+        # contours des séances
+        for corners, color, legend in self.others:
+            poly = self._poly(np.asarray(corners, float), vw)
+            if poly is None:
+                continue
+            p.setPen(QPen(QColor(color), 2, Qt.PenStyle.DashLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPolygon(poly)
+            if legend:
+                p.setPen(QColor(color))
+                p.drawText(poly[3] + QPointF(4, 14), legend)
+        # cadrage et panneaux
+        if self.framing:
+            done = set((self.framing.get("mosaique") or {}).get("faits", []))
+            polys = self.panel_polys(vw)
+            for pan, poly in polys:
+                hi = pan["cle"] == self.highlight
+                if pan["cle"] in done:
+                    p.setBrush(QColor(80, 200, 120, 55))
+                else:
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                p.setPen(QPen(QColor(255, 210, 90) if hi else QColor(90, 230, 140), 3 if hi else 2))
+                p.drawPolygon(poly)
+                # haut de l'image : trait épais et petit triangle
+                a, b = poly[2], poly[3]
+                p.setPen(QPen(QColor(255, 120, 90), 3))
+                p.drawLine(a, b)
+                mid = (a + b) / 2.0
+                cen = (poly[0] + poly[1] + poly[2] + poly[3]) / 4.0
+                d = mid - cen
+                n = max(1e-6, (d.x() ** 2 + d.y() ** 2) ** 0.5)
+                tip = mid + d / n * 10
+                side = QPointF(-d.y() / n * 6, d.x() / n * 6)
+                p.setBrush(QColor(255, 120, 90))
+                p.drawPolygon(QPolygonF([mid + side, mid - side, tip]))
+                if len(polys) > 1:
+                    p.setPen(QColor(255, 255, 255, 220))
+                    p.drawText(cen + QPointF(-8, 5), pan["cle"])
+        # boussole et légende
+        p.setPen(QPen(QColor(255, 200, 80, 230), 2))
+        ox, oy, L = 34.0, 40.0, 22.0
+        p.drawLine(QPointF(ox, oy), QPointF(ox, oy - L))
+        p.drawLine(QPointF(ox, oy), QPointF(ox - L, oy))
+        p.drawText(QPointF(ox - 4, oy - L - 4), "N")
+        p.drawText(QPointF(ox - L - 12, oy + 4), "E")
+        p.setPen(QColor(230, 230, 230, 220))
+        info = f"Vue : {fr(self.fov, 2)}° de large"
+        if self.sky and self.online:
+            info += " · image DSS2 couleur (CDS, Strasbourg)"
+        p.drawText(QPointF(8, h - 8), info)
+        if self.status:
+            p.setPen(QColor(255, 200, 120))
+            p.drawText(QRectF(8, 6, w - 16, 40), int(Qt.AlignmentFlag.AlignRight.value), self.status)
+        p.end()
+
+    # -- souris
+    def _inside_framing(self, pos):
+        for _pan, poly in self.panel_polys():
+            if poly.containsPoint(pos, Qt.FillRule.OddEvenFill):
+                return True
+        return False
+
+    def mousePressEvent(self, e):
+        pos = e.position()
+        vw = self.view_wcs()
+        if e.button() == Qt.MouseButton.LeftButton and self.framing and self._inside_framing(pos):
+            cx, cy = self.to_screen(self.framing["ra"], self.framing["dec"], vw)
+            self._drag = ("framing", pos, (float(cx), float(cy)), vw)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        else:
+            self._drag = ("view", pos, None, vw)
+            self.setCursor(Qt.CursorShape.SizeAllCursor)
+
+    def mouseMoveEvent(self, e):
+        if not self._drag:
+            if self.framing and self._inside_framing(e.position()):
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            else:
+                self.unsetCursor()
+            return
+        kind, start, c0, vw = self._drag
+        d = e.position() - start
+        if kind == "framing":
+            ra, dec = self.to_world(c0[0] + d.x(), c0[1] + d.y(), vw)
+            self.framingMoved.emit(ra, dec)
+        else:
+            ra, dec = self.to_world(self.width() / 2.0 - d.x(), self.height() / 2.0 - d.y(), vw)
+            self.ra, self.dec = ra, float(np.clip(dec, -89.9, 89.9))
+            self.update()
+
+    def mouseReleaseEvent(self, _e):
+        if self._drag and self._drag[0] == "view":
+            self.request_sky()
+        self._drag = None
+        self.unsetCursor()
+
+    def wheelEvent(self, e):
+        steps = e.angleDelta().y() / 120.0
+        if not steps:
+            return
+        mods = e.modifiers()
+        if mods & Qt.KeyboardModifier.ControlModifier and self.framing:
+            step = 0.1 if mods & Qt.KeyboardModifier.ShiftModifier else 1.0
+            self.framingRotated.emit(norm_angle(self.framing.get("angle", 0.0) + step * steps))
+            return
+        self.fov = float(np.clip(self.fov * (0.8 ** steps), 0.05, 100.0))
+        self.request_sky()
+        self.update()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.request_sky()
+
+
+def custom_instruments():
+    """Instruments ajoutés par l'utilisateur (réglages)."""
+    try:
+        data = json.loads(settings().value("cadrage/instruments", "[]") or "[]")
+        return [d for d in data if all(k in d for k in ("nom", "focale", "pixel", "largeur", "hauteur"))]
+    except (TypeError, ValueError):
+        return []
+
+
+class InstrumentDialog(QDialog):
+    """Saisie d'un instrument : focale, taille des pixels et du capteur."""
+
+    def __init__(self, parent=None, inst=None):
+        super().__init__(parent)
+        self.setWindowTitle("Instrument")
+        inst = inst or {"nom": "", "focale": 400.0, "pixel": 3.76, "largeur": 6248, "hauteur": 4176}
+        form = QFormLayout(self)
+        self.nom = QLineEdit(inst.get("nom", ""))
+        self.nom.setPlaceholderText("ex. Canon 1100D + objectif 135 mm")
+        self.focale = QDoubleSpinBox()
+        self.focale.setRange(1, 20000)
+        self.focale.setDecimals(1)
+        self.focale.setSuffix(" mm")
+        self.focale.setValue(float(inst["focale"]))
+        self.pixel = QDoubleSpinBox()
+        self.pixel.setRange(0.5, 30)
+        self.pixel.setDecimals(2)
+        self.pixel.setSuffix(" µm")
+        self.pixel.setValue(float(inst["pixel"]))
+        self.largeur, self.hauteur = QSpinBox(), QSpinBox()
+        for sb, v in ((self.largeur, inst["largeur"]), (self.hauteur, inst["hauteur"])):
+            sb.setRange(16, 20000)
+            sb.setSuffix(" px")
+            sb.setValue(int(v))
+        self.info = QLabel()
+        form.addRow("Nom", self.nom)
+        form.addRow("Focale", self.focale)
+        form.addRow("Taille des pixels", self.pixel)
+        form.addRow("Largeur du capteur", self.largeur)
+        form.addRow("Hauteur du capteur", self.hauteur)
+        form.addRow("", self.info)
+        for sb in (self.focale, self.pixel, self.largeur, self.hauteur):
+            sb.valueChanged.connect(lambda *_a: self._update())
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        form.addRow(bb)
+        self._update()
+
+    def instrument(self):
+        return {"code": "", "nom": self.nom.text().strip() or "Instrument",
+                "focale": self.focale.value(), "pixel": self.pixel.value(),
+                "largeur": self.largeur.value(), "hauteur": self.hauteur.value()}
+
+    def _update(self):
+        inst = self.instrument()
+        fw, fh = instrument_fov(inst)
+        self.info.setText(f"Champ {fr(fw, 2)}° × {fr(fh, 2)}° · {fr(instrument_scale(inst), 2)}″/px")
+
+
+class FramingManager(QDialog):
+    """Gestionnaire de cadrages : liste par cible, préparation sur la carte du
+    ciel, mosaïques, coordonnées à saisir et historique des séances."""
+
+    def __init__(self, parent=None, select_id=None, series_inst=None):
+        super().__init__(parent)
+        self.setWindowTitle("Gestionnaire de cadrages")
+        self.resize(1280, 820)
+        self.framings = load_framings()
+        self.series_inst = series_inst
+        self.cur = None
+        self._busy = False
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(600)
+        self._save_timer.timeout.connect(self.save)
+        split = QSplitter(Qt.Orientation.Horizontal, self)
+        lay = QVBoxLayout(self)
+        lay.addWidget(split)
+
+        # à gauche : la liste
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        self.list = QTreeWidget()
+        self.list.setHeaderLabels(["Cible", "Instrument", "Mosaïque", "Séances"])
+        self.list.setRootIsDecorated(False)
+        self.list.currentItemChanged.connect(lambda *_a: self._on_select())
+        ll.addWidget(self.list, 1)
+        row = QHBoxLayout()
+        for text, slot in (("Nouveau", self.new), ("Dupliquer", self.duplicate), ("Supprimer", self.delete)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        ll.addLayout(row)
+        split.addWidget(left)
+
+        # à droite : le cadrage choisi
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        form = QFormLayout()
+        trow = QHBoxLayout()
+        self.cible = QLineEdit()
+        self.cible.setPlaceholderText("M 42, NGC 7380, Sh2-129, IC 1396…")
+        self.cible.editingFinished.connect(self._on_fields)
+        self.cible.returnPressed.connect(self.lookup)
+        look = QPushButton("Chercher la cible")
+        look.setToolTip("Coordonnées par le service Sesame du CDS (internet)")
+        look.clicked.connect(self.lookup)
+        trow.addWidget(self.cible, 1)
+        trow.addWidget(look)
+        form.addRow("Cible", trow)
+        crow = QHBoxLayout()
+        self.ra_edit, self.dec_edit = QLineEdit(), QLineEdit()
+        self.ra_edit.setPlaceholderText("05 35 17,3 (heures) ou 83,82°")
+        self.dec_edit.setPlaceholderText("−05 23 28")
+        for ed in (self.ra_edit, self.dec_edit):
+            ed.editingFinished.connect(self._on_fields)
+        crow.addWidget(QLabel("RA"))
+        crow.addWidget(self.ra_edit, 1)
+        crow.addWidget(QLabel("DEC"))
+        crow.addWidget(self.dec_edit, 1)
+        form.addRow("Centre", crow)
+        irow = QHBoxLayout()
+        self.inst = QComboBox()
+        self.inst.activated.connect(lambda *_a: self._on_instrument())
+        irow.addWidget(self.inst, 1)
+        self.angle = QDoubleSpinBox()
+        self.angle.setRange(-180.0, 180.0)
+        self.angle.setDecimals(1)
+        self.angle.setSingleStep(0.5)
+        self.angle.setWrapping(True)
+        self.angle.setSuffix(" °")
+        self.angle.setToolTip("Angle de position (convention ASTAP, celle de l'aperçu "
+                              "d'empilement). Sur la carte : Ctrl + molette.")
+        self.angle.valueChanged.connect(lambda *_a: self._on_fields())
+        irow.addWidget(QLabel("Angle"))
+        irow.addWidget(self.angle)
+        form.addRow("Instrument", irow)
+        mrow = QHBoxLayout()
+        self.cols, self.rows, self.ovl = QSpinBox(), QSpinBox(), QSpinBox()
+        for sb, lo, hi in ((self.cols, 1, 12), (self.rows, 1, 12), (self.ovl, 0, 50)):
+            sb.setRange(lo, hi)
+            sb.valueChanged.connect(lambda *_a: self._on_fields())
+        self.ovl.setSuffix(" %")
+        mrow.addWidget(self.cols)
+        mrow.addWidget(QLabel("colonne(s) ×"))
+        mrow.addWidget(self.rows)
+        mrow.addWidget(QLabel("rangée(s), recouvrement"))
+        mrow.addWidget(self.ovl)
+        mrow.addStretch(1)
+        form.addRow("Mosaïque", mrow)
+        self.notes = QLineEdit()
+        self.notes.editingFinished.connect(self._on_fields)
+        form.addRow("Notes", self.notes)
+        rl.addLayout(form)
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        rl.addWidget(self.hint)
+        vrow = QHBoxLayout()
+        self.online = QCheckBox("Image du ciel (DSS2, internet)")
+        self.online.setChecked(setting_bool("cadrage/ciel", True))
+        self.online.toggled.connect(self._on_online)
+        center = QPushButton("Centrer la vue")
+        center.clicked.connect(lambda: self.sky.fit())
+        here = QPushButton("Centre de la vue → cadrage")
+        here.setToolTip("Place le cadrage au centre de la carte")
+        here.clicked.connect(lambda: self._move(self.sky.ra, self.sky.dec))
+        vrow.addWidget(self.online)
+        vrow.addStretch(1)
+        vrow.addWidget(here)
+        vrow.addWidget(center)
+        rl.addLayout(vrow)
+        self.sky = SkyView()
+        self.sky.set_online(self.online.isChecked())
+        self.sky.framingMoved.connect(self._move)
+        self.sky.framingRotated.connect(self.angle.setValue)
+        tabs_split = QSplitter(Qt.Orientation.Vertical)
+        tabs_split.addWidget(self.sky)
+        self.tabs = QTabWidget()
+        # coordonnées
+        cw = QWidget()
+        cl = QVBoxLayout(cw)
+        self.coords = QPlainTextEdit()
+        self.coords.setReadOnly(True)
+        cl.addWidget(self.coords)
+        crow2 = QHBoxLayout()
+        copy = QPushButton("Copier les coordonnées")
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(self.coords.toPlainText()))
+        crow2.addStretch(1)
+        crow2.addWidget(copy)
+        cl.addLayout(crow2)
+        self.tabs.addTab(cw, "Coordonnées")
+        # panneaux
+        self.panels = QTableWidget(0, 5)
+        self.panels.setHorizontalHeaderLabels(["Panneau", "RA", "DEC", "Angle", "Fait"])
+        self.panels.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.panels.itemChanged.connect(self._on_panel_item)
+        self.panels.currentCellChanged.connect(lambda r, *_a: self._on_panel_row(r))
+        self.tabs.addTab(self.panels, "Panneaux")
+        # historique
+        hw = QWidget()
+        hl = QVBoxLayout(hw)
+        self.hist = QTableWidget(0, 6)
+        self.hist.setHorizontalHeaderLabels(["Nuit", "Panneau", "Décalage", "Rotation",
+                                             "Recouvrement", "Dossier"])
+        self.hist.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.hist.horizontalHeader().setStretchLastSection(True)
+        self.hist.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.hist.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.hist.currentCellChanged.connect(lambda r, *_a: self._on_hist_row(r))
+        hl.addWidget(self.hist)
+        hrow = QHBoxLayout()
+        hrow.addWidget(QLabel("Les séances s'ajoutent par Cadrage ▸ Comparer la série à son cadrage."))
+        hrow.addStretch(1)
+        rm = QPushButton("Retirer la séance")
+        rm.clicked.connect(self.remove_session)
+        hrow.addWidget(rm)
+        hl.addLayout(hrow)
+        self.tabs.addTab(hw, "Séances")
+        tabs_split.addWidget(self.tabs)
+        tabs_split.setStretchFactor(0, 3)
+        tabs_split.setStretchFactor(1, 1)
+        rl.addWidget(tabs_split, 1)
+        split.addWidget(right)
+        split.setStretchFactor(1, 3)
+        split.setSizes([330, 950])
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(self.close)
+        bb.accepted.connect(self.close)
+        lay.addWidget(bb)
+        self._fill_list(select_id)
+        if not self.framings:
+            self.new()
+
+    # -- liste
+    def _fill_list(self, select_id=None):
+        self._busy = True
+        self.list.clear()
+        sel = None
+        for fm in sorted(self.framings, key=lambda f: (norm_name(f.get("cible")), f.get("cree", ""))):
+            mos = fm.get("mosaique") or {}
+            n = int(mos.get("colonnes", 1)) * int(mos.get("lignes", 1))
+            done = len(set(mos.get("faits", [])))
+            it = QTreeWidgetItem([fm.get("cible") or "Sans nom", fm["instrument"].get("nom", "?"),
+                                  f"{mos.get('colonnes', 1)} × {mos.get('lignes', 1)} ({done}/{n})" if n > 1 else "—",
+                                  str(len(fm.get("seances", [])))])
+            it.setData(0, USER_ROLE, fm["id"])
+            self.list.addTopLevelItem(it)
+            if fm["id"] == select_id or (sel is None and select_id is None):
+                sel = it
+        for c in range(4):
+            self.list.resizeColumnToContents(c)
+        if sel is not None:
+            self.list.setCurrentItem(sel)
+        self._busy = False
+        self._show(self._find(sel.data(0, USER_ROLE)) if sel is not None else None)
+
+    def _find(self, fid):
+        return next((f for f in self.framings if f["id"] == fid), None)
+
+    def _on_select(self):
+        if self._busy:
+            return
+        it = self.list.currentItem()
+        self._show(self._find(it.data(0, USER_ROLE)) if it else None)
+
+    def _refresh_item(self):
+        it = self.list.currentItem()
+        fm = self.cur
+        if not it or not fm:
+            return
+        mos = fm.get("mosaique") or {}
+        n = int(mos.get("colonnes", 1)) * int(mos.get("lignes", 1))
+        it.setText(0, fm.get("cible") or "Sans nom")
+        it.setText(1, fm["instrument"].get("nom", "?"))
+        it.setText(2, f"{mos.get('colonnes', 1)} × {mos.get('lignes', 1)} "
+                      f"({len(set(mos.get('faits', [])))}/{n})" if n > 1 else "—")
+        it.setText(3, str(len(fm.get("seances", []))))
+
+    # -- affichage d'un cadrage
+    def _fill_instruments(self, fm):
+        self.inst.clear()
+        for code in FRAMING_RIGS:
+            self.inst.addItem(FRAMING_RIGS[code][0], rig_instrument(code))
+        for inst in custom_instruments():
+            self.inst.addItem(inst["nom"], dict(inst, code=""))
+        if self.series_inst:
+            self.inst.addItem(f"Série affichée : {self.series_inst['nom']}", dict(self.series_inst))
+        cur = fm["instrument"] if fm else None
+        idx = -1
+        for i in range(self.inst.count()):
+            d = self.inst.itemData(i)
+            if cur and d.get("nom") == cur.get("nom") and abs(float(d["focale"]) - float(cur["focale"])) < 0.05 \
+                    and int(d["largeur"]) == int(cur["largeur"]):
+                idx = i
+                break
+        if cur and idx < 0:
+            self.inst.addItem(cur.get("nom", "Instrument du cadrage"), dict(cur))
+            idx = self.inst.count() - 1
+        self.inst.addItem("Autre instrument…", None)
+        self.inst.setCurrentIndex(max(0, idx))
+
+    def _show(self, fm):
+        self.cur = fm
+        self._busy = True
+        enabled = fm is not None
+        for w_ in (self.cible, self.ra_edit, self.dec_edit, self.inst, self.angle, self.cols,
+                   self.rows, self.ovl, self.notes):
+            w_.setEnabled(enabled)
+        if fm:
+            self.cible.setText(fm.get("cible", ""))
+            self.ra_edit.setText(ra_hms(fm["ra"]))
+            self.dec_edit.setText(dec_dms(fm["dec"]))
+            self._fill_instruments(fm)
+            self.angle.setValue(norm_angle(fm.get("angle", 0.0)))
+            mos = fm.get("mosaique") or {}
+            self.cols.setValue(int(mos.get("colonnes", 1)))
+            self.rows.setValue(int(mos.get("lignes", 1)))
+            self.ovl.setValue(int(round(float(mos.get("recouvrement", 15)))))
+            self.notes.setText(fm.get("notes", ""))
+        self._busy = False
+        self.sky.others = []
+        self.sky.set_framing(fm, fit=True)
+        self._update_details()
+
+    def _update_details(self):
+        fm = self.cur
+        if not fm:
+            self.coords.setPlainText("")
+            self.panels.setRowCount(0)
+            self.hist.setRowCount(0)
+            self.hint.setText("Aucun cadrage : cliquez sur Nouveau.")
+            return
+        self.coords.setPlainText(framing_text(fm) + (f"\nNotes : {fm['notes']}" if fm.get("notes") else ""))
+        code = fm["instrument"].get("code", "")
+        hint = ("Glissez le cadrage sur la carte pour le déplacer, Ctrl + molette pour le tourner "
+                "(Ctrl + Maj : au dixième de degré). Le trait rouge marque le haut de l'image.")
+        if code in ("dtele", "dwide"):
+            hint += (" Le Dwarf ne règle pas l'angle : en alt-azimutal le champ tourne pendant la nuit, "
+                     "en équatorial l'angle dépend de la mise en station ; gardez de la marge autour "
+                     "de l'objet.")
+        self.hint.setText(hint)
+        self._busy = True
+        panels = mosaic_panels(fm)
+        done = set((fm.get("mosaique") or {}).get("faits", []))
+        self.panels.setRowCount(len(panels))
+        for i, pn in enumerate(panels):
+            vals = [pn["cle"], ra_hms(pn["ra"]), dec_dms(pn["dec"]), f"{fr(pn['angle'], 1)}°"]
+            for j, v in enumerate(vals):
+                item = QTableWidgetItem(v)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.panels.setItem(i, j, item)
+            chk = QTableWidgetItem("")
+            chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            chk.setCheckState(Qt.CheckState.Checked if pn["cle"] in done else Qt.CheckState.Unchecked)
+            chk.setData(USER_ROLE, pn["cle"])
+            self.panels.setItem(i, 4, chk)
+        seances = fm.get("seances", [])
+        self.hist.setRowCount(len(seances))
+        for i, s in enumerate(seances):
+            vals = [s.get("nuit", ""), s.get("panneau", ""), f"{fr(s.get('decalage', 0), 1)}′",
+                    f"{fr_signed(s.get('rotation', 0), 1)}°", f"{fr(100 * s.get('recouvrement', 0), 0)} %",
+                    s.get("dossier", "")]
+            for j, v in enumerate(vals):
+                self.hist.setItem(i, j, QTableWidgetItem(v))
+        self._busy = False
+        self.tabs.setTabText(1, f"Panneaux ({len(done & {p['cle'] for p in panels})}/{len(panels)})")
+        self.tabs.setTabText(2, f"Séances ({len(seances)})")
+
+    # -- modifications
+    def _changed(self, refit=False):
+        if not self.cur:
+            return
+        self.cur["modifie"] = datetime.now().isoformat(timespec="seconds")
+        self._save_timer.start()
+        self._refresh_item()
+        if refit:
+            self.sky.fit()
+        self.sky.update()
+        self._update_details()
+
+    def _on_fields(self):
+        if self._busy or not self.cur:
+            return
+        fm = self.cur
+        fm["cible"] = self.cible.text().strip()
+        ra, dec = parse_ra(self.ra_edit.text()), parse_dec(self.dec_edit.text())
+        moved = False
+        if ra is not None and dec is not None:
+            moved = angular_sep(ra, dec, fm["ra"], fm["dec"]) > 1e-6
+            fm["ra"], fm["dec"] = ra, dec
+        else:
+            self.ra_edit.setText(ra_hms(fm["ra"]))
+            self.dec_edit.setText(dec_dms(fm["dec"]))
+        fm["angle"] = norm_angle(self.angle.value())
+        mos = fm.setdefault("mosaique", {})
+        grown = (self.cols.value(), self.rows.value()) != (mos.get("colonnes", 1), mos.get("lignes", 1))
+        mos["colonnes"], mos["lignes"] = self.cols.value(), self.rows.value()
+        mos["recouvrement"] = self.ovl.value()
+        keys = {panel_key(c, r) for c in range(mos["colonnes"]) for r in range(mos["lignes"])}
+        mos["faits"] = [k for k in mos.get("faits", []) if k in keys]
+        fm["notes"] = self.notes.text().strip()
+        self._changed(refit=moved or grown)
+
+    def _on_instrument(self):
+        if self._busy or not self.cur:
+            return
+        data = self.inst.currentData()
+        if data is None:                                  # « Autre instrument… »
+            dlg = InstrumentDialog(self, self.cur["instrument"])
+            if not dlg.exec():
+                self._fill_instruments(self.cur)
+                return
+            data = dlg.instrument()
+            lst = [i for i in custom_instruments() if i["nom"] != data["nom"]] + [data]
+            settings().setValue("cadrage/instruments", json.dumps(lst, ensure_ascii=False))
+        self.cur["instrument"] = dict(data)
+        self._busy = True
+        self._fill_instruments(self.cur)
+        self._busy = False
+        self._changed(refit=True)
+
+    def _move(self, ra, dec):
+        if not self.cur:
+            return
+        self.cur["ra"], self.cur["dec"] = float(ra) % 360.0, float(np.clip(dec, -89.99, 89.99))
+        self._busy = True
+        self.ra_edit.setText(ra_hms(self.cur["ra"]))
+        self.dec_edit.setText(dec_dms(self.cur["dec"]))
+        self._busy = False
+        self._changed()
+
+    def _on_panel_item(self, item):
+        if self._busy or not self.cur or item.column() != 4:
+            return
+        key = item.data(USER_ROLE)
+        mos = self.cur.setdefault("mosaique", {})
+        done = set(mos.get("faits", []))
+        if item.checkState() == Qt.CheckState.Checked:
+            done.add(key)
+        else:
+            done.discard(key)
+        mos["faits"] = sorted(done)
+        self._changed()
+
+    def _on_panel_row(self, row):
+        it = self.panels.item(row, 0) if row >= 0 else None
+        self.sky.highlight = it.text() if it else None
+        self.sky.update()
+
+    def _on_hist_row(self, row):
+        seances = (self.cur or {}).get("seances", [])
+        if not (0 <= row < len(seances)):
+            self.sky.others = []
+        else:
+            s = seances[row]
+            if s.get("coins"):
+                self.sky.others = [(np.array(s["coins"], float), "#ff9a3c", s.get("nuit", ""))]
+        self.sky.update()
+
+    def _on_online(self, on):
+        settings().setValue("cadrage/ciel", bool(on))
+        self.sky.set_online(on)
+
+    def lookup(self):
+        if not self.cur:
+            return
+        name = self.cible.text().strip()
+        if not name:
+            return
+        QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
+        try:
+            ra, dec = sesame_resolve(name)
+        except ValueError as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.information(self, APP_NAME, f"{e}. Vérifiez l'orthographe (M 42, "
+                                    "NGC 7380, IC 1396, Sh2-129…) ou saisissez RA et DEC.")
+            return
+        except OSError as e:
+            QApplication.restoreOverrideCursor()
+            known = framing_for_target([f for f in self.framings if f is not self.cur], name)
+            if known and norm_name(known[0].get("cible")) == norm_name(name):
+                ra, dec = known[0]["ra"], known[0]["dec"]
+                QMessageBox.information(self, APP_NAME, "Pas de connexion : centre repris du "
+                                        f"cadrage « {framing_title(known[0])} ».")
+            else:
+                QMessageBox.warning(self, APP_NAME, f"Recherche impossible : {e}.\n"
+                                    "Saisissez RA et DEC à la main.")
+                return
+        finally:
+            if QApplication.overrideCursor():
+                QApplication.restoreOverrideCursor()
+        self.cur["cible"] = name
+        self._move(ra, dec)
+        self.sky.fit()
+
+    def new(self):
+        base = self.cur["instrument"] if self.cur else (self.series_inst or rig_instrument("dtele"))
+        fm = new_framing("", self.sky.ra if self.cur else 83.82, self.sky.dec if self.cur else -5.39, base)
+        self.framings.append(fm)
+        self.save()
+        self._fill_list(fm["id"])
+        self.cible.setFocus()
+
+    def duplicate(self):
+        if not self.cur:
+            return
+        fm = json.loads(json.dumps(self.cur))
+        fm.update(id=uuid.uuid4().hex[:12], seances=[], origine="plan",
+                  cree=datetime.now().isoformat(timespec="seconds"))
+        fm["mosaique"]["faits"] = []
+        fm["cible"] = (fm.get("cible") or "") + " (copie)"
+        self.framings.append(fm)
+        self.save()
+        self._fill_list(fm["id"])
+
+    def delete(self):
+        if not self.cur:
+            return
+        if QMessageBox.question(self, APP_NAME, f"Supprimer le cadrage « {framing_title(self.cur)} » "
+                                "et son historique ?") != QMessageBox.StandardButton.Yes:
+            return
+        self.framings = [f for f in self.framings if f is not self.cur]
+        self.cur = None
+        self.save()
+        self._fill_list()
+
+    def remove_session(self):
+        row = self.hist.currentRow()
+        if not self.cur or not (0 <= row < len(self.cur.get("seances", []))):
+            return
+        del self.cur["seances"][row]
+        self.sky.others = []
+        self._changed()
+
+    def save(self):
+        try:
+            save_framings(self.framings)
+        except OSError as e:
+            QMessageBox.warning(self, APP_NAME, f"Cadrages non enregistrés : {e}")
+
+    def closeEvent(self, e):
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            self.save()
+        super().closeEvent(e)
+
+    def done(self, r):
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            self.save()
+        super().done(r)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -5945,6 +7310,11 @@ class MainWindow(QMainWindow):
                      "Ctrl+Shift+F")
         m.addSeparator()
         self._action(m, "Enregistrer les mesures (CSV)…", self.save_csv)
+
+        m = mb.addMenu("&Cadrage")
+        self._action(m, "Gestionnaire de cadrages…", self.framing_manager, "Ctrl+Shift+G")
+        self._action(m, "Comparer la série à son cadrage…", self.compare_framing_dialog,
+                     "Ctrl+Shift+C")
 
         m = mb.addMenu("&Export")
         self._action(m, "Créer un SER avec les images sélectionnées…",
@@ -9214,6 +10584,226 @@ class MainWindow(QMainWindow):
             },
         })
         self.show_quick_stack(res)
+
+    # -- cadrages
+    def series_instrument(self):
+        """Instrument de la série affichée, d'après l'en-tête de sa référence
+        (focale, taille des pixels, taille de l'image), ou None."""
+        src = self.ref
+        if src is None:
+            src = next((it.data(0, ROLE_SRC) for it in self.working_items()
+                        if self.item_type(it) == "light"), None)
+        if src is None:
+            return None
+        try:
+            if src[1] < 0 and is_fits(src[0]):
+                h = fits.getheader(src[0], 0)
+                if int(h.get("NAXIS", 0) or 0) < 2:
+                    h = fits.getheader(src[0], 1)
+                wid, hgt = int(h.get("NAXIS1") or 0), int(h.get("NAXIS2") or 0)
+            else:
+                data, h, _ = read_source(src)
+                hgt, wid = data.shape[:2]
+            foc = float(h.get("FOCALLEN") or h.get("FOCAL") or 0)
+            pix = float(h.get("XPIXSZ") or h.get("PIXSIZE1") or 0)
+        except Exception:   # noqa: BLE001
+            return None
+        if foc <= 0 or pix <= 0 or wid <= 0 or hgt <= 0:
+            return None
+        code = rig_of({"camera": h.get("CAMERA") or h.get("INSTRUME") or "", "focal": foc})
+        nom = FRAMING_RIGS[code][0] if code in FRAMING_RIGS else (
+            str(h.get("TELESCOP") or h.get("INSTRUME") or "").strip() or f"{foc:g} mm")
+        return {"code": code or "", "nom": nom, "focale": foc, "pixel": pix,
+                "largeur": wid, "hauteur": hgt}
+
+    def framing_manager(self, select_id=None):
+        """Ouvre le gestionnaire de cadrages (fenêtre non bloquante)."""
+        old = getattr(self, "_framing_dlg", None)
+        if old is not None:
+            try:
+                old.close()
+            except RuntimeError:
+                pass
+        dlg = FramingManager(self, select_id, self.series_instrument())
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self._framing_dlg = dlg
+        dlg.show()
+
+    def series_nights(self):
+        """Une brute gardée par nuit de la série affichée : la référence pour
+        sa nuit, sinon la première de la nuit. [(nuit, source)]."""
+        by = OrderedDict()
+        lights = [it for it in self.working_items()
+                  if self.item_type(it) == "light" and not it.data(0, ROLE_REJ)]
+        for src in self.light_order([it.data(0, ROLE_SRC) for it in lights]):
+            meta = self.find_item(src).data(0, ROLE_META) or {}
+            by.setdefault(night_of(meta.get("date")), []).append(src)
+        out = []
+        for night, srcs in by.items():
+            out.append((night, self.ref if self.ref in srcs else srcs[0]))
+        return out
+
+    def compare_framing_dialog(self):
+        """Résout une brute par nuit de la série et la compare à un cadrage
+        enregistré : décalage, rotation, recouvrement, panneau de mosaïque."""
+        if getattr(self, "planet", False):
+            QMessageBox.information(self, APP_NAME, "Série planétaire : pas de cadrage à comparer.")
+            return
+        nights = self.series_nights()
+        if not nights:
+            QMessageBox.information(self, APP_NAME, "Aucune brute gardée dans la série affichée.")
+            return
+        if not self.find_solver():
+            _w, msg = self.run_plate_solve({"stack": np.zeros((2, 2, 1), np.float32),
+                                            "header": fits.Header(), "scale": 1}, self)
+            QMessageBox.information(self, APP_NAME, msg)
+            return
+        solved, failures = [], []
+        for night, src in nights:
+            try:
+                data, header, _ = read_source(src)
+                img, factor = qs_prepare(data, header)
+            except Exception as e:   # noqa: BLE001
+                failures.append(f"{src_name(src)} : {e}")
+                continue
+            wcs, msg = self.run_plate_solve({"stack": img, "header": header, "scale": factor}, self)
+            if wcs:
+                solved.append({"night": night, "src": src, "wcs": wcs, "shape": img.shape[:2],
+                               "factor": factor, "header": header})
+            else:
+                failures.append(f"{src_name(src)} : {msg}")
+        if not solved:
+            QMessageBox.warning(self, APP_NAME, "Aucune image résolue.\n" + "\n".join(failures))
+            return
+        first = solved[0]
+        meta = self.find_item(first["src"]).data(0, ROLE_META) or {}
+        cible = target_name(meta, first["src"][0])
+        s0 = wcs_summary(first["wcs"], first["shape"], first["factor"])
+        framings = load_framings()
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Comparer la série à son cadrage")
+        dlg.resize(1100, 820)
+        lay = QVBoxLayout(dlg)
+        top = QHBoxLayout()
+        top.addWidget(QLabel(f"Séance : {cible} · {len(solved)} nuit(s) résolue(s)"
+                             + (f", {len(failures)} échec(s)" if failures else "") + " · cadrage :"))
+        combo = QComboBox()
+        for fm in framing_for_target(framings, cible, s0["ra"], s0["dec"]):
+            d = angular_sep(fm["ra"], fm["dec"], s0["ra"], s0["dec"])
+            combo.addItem(f"{framing_title(fm)}  ({fr(d, 1)}° du centre)", fm["id"])
+        if not framings:
+            combo.addItem("aucun cadrage enregistré", None)
+        top.addWidget(combo, 1)
+        lay.addLayout(top)
+        sky = SkyView()
+        sky.set_online(setting_bool("cadrage/ciel", True))
+        lay.addWidget(sky, 3)
+        report = QPlainTextEdit()
+        report.setReadOnly(True)
+        lay.addWidget(report, 1)
+        state = {"fm": None, "cmps": []}
+
+        def label(n):
+            return n.strftime("%d/%m/%Y") if n else "date inconnue"
+
+        def refresh():
+            fid = combo.currentData()
+            fm = next((f for f in framings if f["id"] == fid), None)
+            state["fm"], state["cmps"] = fm, []
+            colors = ["#ff9a3c", "#ff5ad1", "#5ad1ff", "#ffe15a", "#b28cff"]
+            others, lines = [], []
+            for k, s in enumerate(solved):
+                corners = wcs_corners(s["wcs"], s["shape"])
+                others.append((corners, colors[k % len(colors)], f"nuit du {label(s['night'])}"))
+                if fm:
+                    cmp = compare_framing(fm, s["wcs"], s["shape"], s["factor"])
+                    state["cmps"].append((s, cmp))
+                    lines.append(f"Nuit du {label(s['night'])} ({src_name(s['src'])}) :")
+                    lines += ["  " + t for t in framing_report(fm, cmp)]
+                else:
+                    sm = wcs_summary(s["wcs"], s["shape"], s["factor"])
+                    lines.append(f"Nuit du {label(s['night'])} : centre RA {ra_hms(sm['ra'])}, "
+                                 f"DEC {dec_dms(sm['dec'])}, angle {fr(sm['angle'], 1)}°, champ "
+                                 f"{fr(sm['fov'][0], 2)}° × {fr(sm['fov'][1], 2)}°.")
+            if not fm:
+                lines.append("")
+                lines.append("Aucun cadrage enregistré : « Nouveau cadrage d'après cette séance » "
+                             "garde celui-ci comme référence pour les prochaines nuits.")
+            if failures:
+                lines.append("")
+                lines += ["Non résolue : " + f for f in failures]
+            sky.others = others
+            if fm:
+                sky.set_framing(fm)
+                sky.fit(fm, others)
+            else:
+                sky.set_framing(None)
+                sky.set_view(s0["ra"], s0["dec"], max(s0["fov"]) * 2.2)
+            report.setPlainText("\n".join(lines))
+        combo.currentIndexChanged.connect(lambda *_a: refresh())
+
+        def add_history():
+            fm = state["fm"]
+            if not fm or not state["cmps"]:
+                return
+            all_f = load_framings()
+            tgt = next((f for f in all_f if f["id"] == fm["id"]), None)
+            if tgt is None:
+                return
+            done = set(tgt["mosaique"].get("faits", []))
+            for s, cmp in state["cmps"]:
+                rec = session_record(cmp, s["night"], os.path.dirname(s["src"][0]))
+                tgt["seances"] = [x for x in tgt["seances"]
+                                  if not (x.get("nuit") == rec["nuit"] and x.get("dossier") == rec["dossier"])]
+                tgt["seances"].append(rec)
+                if cmp["multi"] and cmp["recouvrement"] >= FRAMING_NEAR:
+                    done.add(cmp["panneau"])
+            tgt["seances"].sort(key=lambda x: x.get("nuit", ""))
+            tgt["mosaique"]["faits"] = sorted(done)
+            tgt["modifie"] = datetime.now().isoformat(timespec="seconds")
+            try:
+                save_framings(all_f)
+            except OSError as e:
+                QMessageBox.warning(dlg, APP_NAME, f"Historique non enregistré : {e}")
+                return
+            framings[:] = all_f
+            self.statusBar().showMessage(
+                f"{len(state['cmps'])} séance(s) ajoutée(s) à « {framing_title(tgt)} »", 8000)
+
+        def from_session():
+            all_f = load_framings()
+            fm = framing_from_solution(first["wcs"], first["shape"], first["factor"], first["header"], cible)
+            cmp = compare_framing(fm, first["wcs"], first["shape"], first["factor"])
+            fm["seances"].append(session_record(cmp, first["night"], os.path.dirname(first["src"][0])))
+            all_f.append(fm)
+            try:
+                save_framings(all_f)
+            except OSError as e:
+                QMessageBox.warning(dlg, APP_NAME, f"Cadrage non enregistré : {e}")
+                return
+            dlg.accept()
+            self.framing_manager(fm["id"])
+
+        brow = QHBoxLayout()
+        b_add = QPushButton("Ajouter à l'historique du cadrage")
+        b_add.setToolTip("Garde ces nuits dans l'historique du cadrage choisi ; les panneaux "
+                         f"de mosaïque couverts à {int(FRAMING_NEAR * 100)} % ou plus sont cochés.")
+        b_add.clicked.connect(add_history)
+        b_add.setEnabled(bool(framings))
+        b_new = QPushButton("Nouveau cadrage d'après cette séance")
+        b_new.clicked.connect(from_session)
+        b_open = QPushButton("Ouvrir le gestionnaire")
+        b_open.clicked.connect(lambda: (dlg.accept(), self.framing_manager(state["fm"]["id"] if state["fm"] else None)))
+        close = QPushButton("Fermer")
+        close.clicked.connect(dlg.accept)
+        for b in (b_add, b_new, b_open):
+            brow.addWidget(b)
+        brow.addStretch(1)
+        brow.addWidget(close)
+        lay.addLayout(brow)
+        refresh()
+        dlg.exec()
 
     def run_plate_solve(self, res, parent=None):
         """Résout l'aperçu avec ASTAP (ou Siril). Renvoie (solution, message)."""

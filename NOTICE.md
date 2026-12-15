@@ -417,6 +417,50 @@ scp -o BatchMode=yes -o ConnectTimeout=15 {fichier} cioeri@astroplan.ericcioli.f
 
 La commande ne doit pas demander de mot de passe. Une fois pour toutes, sur l'ordinateur : `ssh-keygen` (touche Entrée à chaque question), puis `ssh-copy-id cioeri@astroplan.ericcioli.fr`. Sur le serveur, rendez le fichier modifiable par votre compte : `sudo touch /var/www/astroplan/site/journal.json && sudo chown cioeri /var/www/astroplan/site/journal.json`. Le bouton **Tester l'envoi** vérifie le tout.
 
+## Cadrages
+
+Le menu **Cadrage** prépare le cadrage d'une cible, le garde, et vérifie qu'une nouvelle séance le retrouve, nuit après nuit ou panneau après panneau d'une mosaïque.
+
+### Le gestionnaire de cadrages
+
+**Cadrage ▸ Gestionnaire de cadrages…** (Ctrl+Maj+G) ouvre la liste de vos cadrages, à gauche, et la carte du ciel du cadrage choisi, à droite. **Nouveau** crée un cadrage, **Dupliquer** en fait une variante (autre instrument, autre angle), **Supprimer** l'efface avec son historique. Les modifications sont enregistrées au fur et à mesure.
+
+Pour préparer un cadrage :
+
+1. Tapez le nom de la cible (M 42, NGC 7380, IC 1396, Sh2-129…) puis **Chercher la cible** : ses coordonnées viennent du service Sesame du CDS de Strasbourg. Sans connexion, saisissez RA (en heures, « 05 35 17 », ou en degrés, « 83,82° ») et DEC.
+2. Choisissez l'**instrument** : Dwarf 3 TELE ou WIDE, TS 200/800, Omegon 85 ou Askar 60F avec l'ASI294 ou le Canon. **Autre instrument…** permet d'en ajouter un (focale, taille des pixels, taille du capteur), qui reste ensuite dans la liste. Si une série est affichée et que ses en-têtes donnent la focale et la taille des pixels, son instrument est proposé aussi.
+3. Placez le champ sur la carte : **faites-le glisser** pour le déplacer, **Ctrl + molette** pour le tourner (Ctrl + Maj + molette : au dixième de degré), ou réglez l'**angle** directement. Le trait rouge et le petit triangle marquent le haut de l'image.
+4. Pour une **mosaïque**, choisissez le nombre de colonnes et de rangées et le recouvrement entre panneaux (15 % est un bon départ). Les panneaux sont nommés A1, A2… : la lettre pour la rangée (A en haut), le chiffre pour la colonne.
+
+Sur la carte, la **molette** zoome et un **glisser hors du cadrage** (ou au clic droit) déplace la vue. **Centrer la vue** revient sur le cadrage ; **Centre de la vue → cadrage** y amène le cadrage. Le fond est l'image **DSS2 couleur** du CDS, téléchargée pour la vue affichée et gardée en cache (`~/.cache/astrocheck/ciel`) : une vue déjà vue s'affiche sans connexion. Décochez **Image du ciel** pour travailler sans internet : la grille RA/DEC et les champs restent justes.
+
+En bas de la fenêtre :
+
+- **Coordonnées** : centre, angle et champ, et pour une mosaïque les coordonnées de chaque panneau, à copier puis saisir dans l'ASIAIR ou dans l'application du Dwarf.
+- **Panneaux** : cochez les panneaux déjà faits ; un clic sur une ligne met le panneau en évidence sur la carte.
+- **Séances** : l'historique des nuits comparées au cadrage (voir ci-dessous) ; un clic sur une ligne dessine sur la carte le champ réellement photographié cette nuit-là.
+
+L'angle suit la convention d'ASTAP, la même que la résolution astrométrique de l'aperçu d'empilement : c'est la direction du nord dans l'image, comptée depuis le haut vers l'est. Le Dwarf 3 ne règle pas l'angle : en alt-azimutal, le champ tourne pendant la nuit ; en équatorial, l'angle dépend de la mise en station. Gardez donc de la marge autour de l'objet.
+
+Les cadrages sont gardés dans `~/.config/astrocheck/cadrages.json`.
+
+### Comparer une séance à son cadrage
+
+**Cadrage ▸ Comparer la série à son cadrage…** (Ctrl+Maj+C) résout avec ASTAP (ou Siril) une brute gardée de chaque nuit de la série affichée : la référence pour sa nuit, sinon la première brute de la nuit. Il la compare ensuite au cadrage le plus probable : même nom de cible d'abord, sinon le plus proche sur le ciel. Vous pouvez en choisir un autre dans la liste.
+
+Pour chaque nuit, la fenêtre indique :
+
+- le **panneau** de mosaïque photographié, s'il y en a plusieurs ;
+- la part du champ prévu effectivement couverte : au-delà de 97 % le cadrage est **retrouvé**, au-delà de 85 % il est **proche**, en dessous il est **à reprendre** ;
+- le **décalage du centre**, en minutes d'arc, vers l'est ou l'ouest et vers le nord ou le sud ;
+- la **rotation**, ou un **retournement de 180°** de la caméra (même champ, image à l'envers) ;
+- un champ de taille différente (autre instrument, binning, recadrage) ;
+- les coordonnées et l'angle à viser pour revenir au cadrage.
+
+La carte montre le cadrage prévu en vert et le champ réel de chaque nuit en pointillés de couleur.
+
+**Ajouter à l'historique du cadrage** garde ces nuits dans l'onglet **Séances** du cadrage et coche les panneaux de mosaïque couverts à 85 % au moins. **Nouveau cadrage d'après cette séance** enregistre le cadrage réellement photographié (centre, angle, champ) pour servir de référence les nuits suivantes : c'est le plus simple quand une première nuit a donné le cadrage voulu.
+
 ## Darks, flats et offsets
 
 AstroCheck reconnaît le type de chaque image et l'affiche dans la colonne **Type** : brute, dark, flat, offset ou dark de flat. Il lit d'abord le mot-clé IMAGETYP de l'en-tête FITS, écrit par la plupart des logiciels d'acquisition. Sans ce mot-clé, notamment pour les CR2, il se fie au nom du fichier, puis à celui du dossier (Darks, Flats, Offsets, Bias…).
@@ -598,6 +642,8 @@ Cette commande sert aussi à extraire quelques images d'un SER, ou à le convert
 | Ctrl+Maj+F | Contrôle des flats |
 | Ctrl+Maj+A | Aperçu d'empilement rapide |
 | Ctrl+Maj+D | Empiler les brutes avec drizzle |
+| Ctrl+Maj+G | Gestionnaire de cadrages |
+| Ctrl+Maj+C | Comparer la série à son cadrage |
 | Ctrl+J | Mettre à jour le journal AstroPlan |
 | Molette | Zoomer / dézoomer |
 | Ctrl+R | Analyser et classer les images |
