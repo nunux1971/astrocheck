@@ -2345,31 +2345,123 @@ def is_cfa(metas):
     return any(m["type"] == "light" and m.get("bayer") for m in metas)
 
 
+# Réglages de l'empilement Siril (fenêtre « Réglages de l'empilement Siril »)
+SIRIL_REJECTIONS = OrderedDict([          # lettre Siril -> (nom, bas, haut)
+    ("w", ("Winsorized Sigma Clipping", 3.0, 3.0)),
+    ("s", ("Sigma Clipping", 3.0, 3.0)),
+    ("m", ("Sigma Clipping médian", 3.0, 3.0)),
+    ("a", ("MAD Clipping", 3.0, 3.0)),
+    ("l", ("Linear Fit Clipping", 3.0, 3.0)),
+    ("g", ("ESD généralisé (GESD)", 0.3, 0.05)),
+    ("p", ("Percentile Clipping", 0.2, 0.1)),
+    ("n", ("Aucun rejet (moyenne simple)", None, None)),
+])
+SIRIL_NORMS = OrderedDict([
+    ("addscale", "Additive avec mise à l'échelle"),
+    ("add", "Additive"),
+    ("mulscale", "Multiplicative avec mise à l'échelle"),
+    ("mul", "Multiplicative"),
+    ("none", "Aucune"),
+])
+SIRIL_WEIGHTS = OrderedDict([
+    ("noise", "Bruit de fond"),
+    ("wfwhm", "wFWHM (finesse pondérée par le nombre d'étoiles)"),
+    ("nbstars", "Nombre d'étoiles"),
+    ("none", "Aucune"),
+])
+SIRIL_FRAMINGS = OrderedDict([
+    ("ref", "Celui de l'image de référence"),
+    ("min", "Zone commune à toutes les images (recadrée)"),
+    ("max", "Toutes les images (champ agrandi)"),
+    ("cog", "Centré sur l'ensemble des images"),
+])
+SIRIL_STACK_DEFAULTS = {"rej": "w", "lo": 3.0, "hi": 3.0, "norm": "addscale",
+                        "weight": "noise", "framing": "ref", "drizzle": False,
+                        "scale": 1.0, "pixfrac": 1.0, "rgb_equal": True, "bits": "auto"}
+
+
+def siril_stack_options():
+    """Réglages de l'empilement Siril mémorisés (valeurs par défaut sinon)."""
+    o = dict(SIRIL_STACK_DEFAULTS)
+    st = settings()
+    for k, d in SIRIL_STACK_DEFAULTS.items():
+        v = st.value(f"siril/{k}", None)
+        if v is None:
+            continue
+        try:
+            if isinstance(d, bool):
+                o[k] = v in (True, "true", "1", 1)
+            elif isinstance(d, float):
+                o[k] = float(v)
+            else:
+                o[k] = str(v)
+        except (TypeError, ValueError):
+            pass
+    if o["rej"] not in SIRIL_REJECTIONS:
+        o["rej"], o["lo"], o["hi"] = "w", 3.0, 3.0
+    if o["norm"] not in SIRIL_NORMS:
+        o["norm"] = "addscale"
+    if o["weight"] not in SIRIL_WEIGHTS:
+        o["weight"] = "noise"
+    if o["framing"] not in SIRIL_FRAMINGS:
+        o["framing"] = "ref"
+    if o["bits"] not in ("auto", "32", "16"):
+        o["bits"] = "auto"
+    return o
+
+
+def save_siril_stack_options(o):
+    st = settings()
+    for k in SIRIL_STACK_DEFAULTS:
+        st.setValue(f"siril/{k}", o[k])
+
+
+def siril_stack_summary(o):
+    """Résumé des réglages, en une phrase."""
+    rej = SIRIL_REJECTIONS[o["rej"]][0]
+    if o["rej"] != "n":
+        rej += f" ({fr(o['lo'], 2)} / {fr(o['hi'], 2)})"
+    parts = [rej, "normalisation " + SIRIL_NORMS[o["norm"]].lower(),
+             "pondération : " + SIRIL_WEIGHTS[o["weight"]].split(" (")[0].lower()]
+    if o["drizzle"]:
+        parts.append(f"drizzle × {fr(o['scale'], 1)}, pixfrac {fr(o['pixfrac'], 2)}")
+    else:
+        parts.append("sans drizzle")
+    if o["framing"] != "ref" and not o["drizzle"]:
+        parts.append("cadrage : " + SIRIL_FRAMINGS[o["framing"]].lower())
+    return ", ".join(parts)
+
+
 def siril_calibrates(types, cfa):
     """Le script Siril calibre-t-il les brutes (fichiers pp_light écrits) ?"""
     return cfa or bool({"dark", "bias", "flat"} & set(types))
 
 
-def siril_disk_need(n_lights, shape, cfa, types, n_flats=0, bits=32):
+def siril_disk_need(n_lights, shape, cfa, types, n_flats=0, bits=32, opts=None):
     """Place disque (octets) que le script Siril écrira dans le dossier
     process : brutes calibrées (pp_light, en couleur après dématriçage),
     brutes alignées (r_…), flats calibrés et résultat. Les conversions de
     FITS sont des liens symboliques et ne comptent pas. shape : (l, h)."""
+    o = opts or SIRIL_STACK_DEFAULTS
     w, h = shape
     px = float(w) * float(h)
     b = bits // 8
     ch = 3 if cfa else 1
+    drz = bool(o.get("drizzle"))
     need = 0.0
     if siril_calibrates(types, cfa):
-        need += n_lights * px * ch * b                    # pp_light
-    need += n_lights * px * ch * b                        # r_ (alignement)
+        need += n_lights * px * (1 if (drz and cfa) else ch) * b   # pp_light
+    if drz:                                       # images agrandies, et leurs poids
+        need += n_lights * px * ch * b * float(o.get("scale", 1.0)) ** 2 * 1.4
+    else:
+        need += n_lights * px * ch * b                    # r_ (alignement)
     if "flat" in types and ({"bias", "darkflat"} & set(types)):
         need += n_flats * px * b                          # pp_flat
     need += px * ch * 4 * 2                               # masters et résultat
     return need * 1.05
 
 
-def siril_script(types, cfa, version=None, bits=32):
+def siril_script(types, cfa, version=None, bits=32, opts=None):
     """Script de prétraitement Siril adapté aux calibrations disponibles.
     types : ensemble des types présents ; cfa : capteur couleur ;
     version : version de Siril installée (tuple), ou None (syntaxe 1.4).
@@ -2382,6 +2474,8 @@ def siril_script(types, cfa, version=None, bits=32):
     manque (deux fois moins de disque) ; le résultat reste en 32 bits."""
     has = types.__contains__
     old = version is not None and tuple(version[:2]) < (1, 3)
+    o = dict(SIRIL_STACK_DEFAULTS, **(opts or {}))
+    drz = bool(o["drizzle"])
     # Siril 1.4 n'exécute rien si le script contient des caractères non
     # ASCII (accents) : tout le texte reste en ASCII, comme les scripts
     # officiels.
@@ -2427,7 +2521,10 @@ def siril_script(types, cfa, version=None, bits=32):
         opts.append("-bias=bias_stacked")
     if has("flat"):
         opts.append("-flat=pp_flat_stacked")
-    if cfa:
+    if cfa and drz:                   # drizzle bayer : les brutes restent en matrice
+        if opts:
+            opts += ["-cfa", "-equalize_cfa"]
+    elif cfa:
         opts += ["-cfa", "-equalize_cfa", "-debayer"] if opts else ["-debayer"]
     L += ["# Brutes : calibration", "cd lights",
           "convert light -out=../process", "cd ../process"]
@@ -2436,18 +2533,28 @@ def siril_script(types, cfa, version=None, bits=32):
         seq = "pp_light"
     else:
         seq = "light"
+    if drz:
+        reg = [f"register {seq} -drizzle -scale={o['scale']:g} -pixfrac={o['pixfrac']:g} "
+               "-kernel=square" + (" -flat=pp_flat_stacked" if has("flat") else "")]
+    elif o["framing"] != "ref":
+        reg = [f"register {seq} -2pass", f"seqapplyreg {seq} -framing={o['framing']}"]
+    else:
+        reg = [f"register {seq}"]
+    rej = "rej n" if o["rej"] == "n" else f"rej {o['rej']} {o['lo']:g} {o['hi']:g}"
+    norm = "-nonorm" if o["norm"] == "none" else f"-norm={o['norm']} -output_norm"
+    if o["weight"] == "none":
+        weight = ""
+    else:
+        weight = f" -weight_from_{o['weight']}" if old else f" -weight={o['weight']}"
+    rgb = " -rgb_equal" if (cfa and o["rgb_equal"]) else ""
     L += ["",
           "# Alignement : la reference est la premiere image",
-          "# (light_00001 si vous avez numerote a l'export)",
-          f"register {seq}",
-          "",
-          "# Empilement : moyenne avec rejet Winsorized Sigma Clipping (3 / 3),",
-          "# normalisation additive avec mise a l'echelle, ponderation par le",
-          "# bruit de fond, sans drizzle",
-          ] + (["set32bits"] if bits == 16 else []) + [
-          f"stack r_{seq} rej w 3 3 -norm=addscale -output_norm "
-          + ("-weight_from_noise" if old else "-weight=noise")
-          + (" -rgb_equal" if cfa else "") + " -out=resultat",
+          "# (light_00001 si vous avez numerote a l'export)"]
+    L += reg
+    L += ["",
+          "# Empilement : " + siril_stack_summary(o).replace("×", "x")]
+    L += (["set32bits"] if bits == 16 else [])
+    L += [f"stack r_{seq} {rej} {norm}{weight}{rgb} -out=resultat",
           "",
           "load resultat",
           "mirrorx -bottomup",
@@ -5282,6 +5389,168 @@ def find_siril():
     return cmd or None
 
 
+class SirilStackDialog(QDialog):
+    """Réglages de l'empilement Siril : rejet, normalisation, pondération,
+    cadrage, drizzle, profondeur des images intermédiaires."""
+
+    def __init__(self, parent=None, info=None):
+        super().__init__(parent)
+        self.setWindowTitle("Réglages de l'empilement Siril")
+        self.info = info        # (nombre de brutes, (l, h), couleur, types, flats, place libre)
+        o = siril_stack_options()
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        self.rej = QComboBox()
+        for k, (name, _lo, _hi) in SIRIL_REJECTIONS.items():
+            self.rej.addItem(name, k)
+        self.rej.setCurrentIndex(list(SIRIL_REJECTIONS).index(o["rej"]))
+        self.rej.setToolTip("Winsorized : le choix sûr. ESD généralisé : très efficace "
+                            "au-delà d'une cinquantaine d'images. Percentile : peu "
+                            "d'images (moins de 6). Linear Fit : beaucoup d'images "
+                            "avec un fond qui change.")
+        form.addRow("Rejet des pixels aberrants", self.rej)
+        row = QHBoxLayout()
+        self.lo, self.hi = QDoubleSpinBox(), QDoubleSpinBox()
+        for sb, v in ((self.lo, o["lo"]), (self.hi, o["hi"])):
+            sb.setRange(0.0, 10.0)
+            sb.setDecimals(2)
+            sb.setSingleStep(0.1)
+            sb.setValue(v)
+        row.addWidget(QLabel("bas"))
+        row.addWidget(self.lo)
+        row.addWidget(QLabel("haut"))
+        row.addWidget(self.hi)
+        row.addStretch(1)
+        form.addRow("Seuils", row)
+        self.rej.currentIndexChanged.connect(self._rej_changed)
+        self.norm = QComboBox()
+        for k, name in SIRIL_NORMS.items():
+            self.norm.addItem(name, k)
+        self.norm.setCurrentIndex(list(SIRIL_NORMS).index(o["norm"]))
+        self.norm.setToolTip("Additive avec mise à l'échelle : le choix habituel pour les "
+                             "brutes (le fond change au fil de la nuit). Multiplicative : "
+                             "pour les flats.")
+        form.addRow("Normalisation", self.norm)
+        self.weight = QComboBox()
+        for k, name in SIRIL_WEIGHTS.items():
+            self.weight.addItem(name, k)
+        self.weight.setCurrentIndex(list(SIRIL_WEIGHTS).index(o["weight"]))
+        self.weight.setToolTip("Bruit de fond : les poses voilées ou plus bruitées comptent "
+                               "moins. wFWHM et nombre d'étoiles : mesurés par Siril pendant "
+                               "l'alignement.")
+        form.addRow("Pondération", self.weight)
+        self.framing = QComboBox()
+        for k, name in SIRIL_FRAMINGS.items():
+            self.framing.addItem(name, k)
+        self.framing.setCurrentIndex(list(SIRIL_FRAMINGS).index(o["framing"]))
+        self.framing.setToolTip("Avec une rotation de champ (Dwarf en alt-azimutal) ou une "
+                                "dérive, « zone commune » donne une image sans bords "
+                                "vides, « toutes les images » garde tout le champ couvert.")
+        form.addRow("Cadrage du résultat", self.framing)
+        self.drizzle = QCheckBox("Drizzle (drizzle bayer pour un capteur couleur)")
+        self.drizzle.setChecked(o["drizzle"])
+        form.addRow("", self.drizzle)
+        row = QHBoxLayout()
+        self.scale, self.pixfrac = QDoubleSpinBox(), QDoubleSpinBox()
+        self.scale.setRange(1.0, 3.0)
+        self.scale.setSingleStep(0.5)
+        self.scale.setDecimals(1)
+        self.scale.setValue(o["scale"])
+        self.scale.setPrefix("× ")
+        self.pixfrac.setRange(0.1, 1.0)
+        self.pixfrac.setSingleStep(0.05)
+        self.pixfrac.setDecimals(2)
+        self.pixfrac.setValue(o["pixfrac"])
+        row.addWidget(QLabel("échelle"))
+        row.addWidget(self.scale)
+        row.addWidget(QLabel("pixfrac"))
+        row.addWidget(self.pixfrac)
+        row.addStretch(1)
+        form.addRow("", row)
+        self.rgb_equal = QCheckBox("Égaliser le fond des trois couleurs (capteur couleur)")
+        self.rgb_equal.setChecked(o["rgb_equal"])
+        form.addRow("", self.rgb_equal)
+        self.bits = QComboBox()
+        for k, name in (("auto", "Automatique : 32 bits, ou 16 bits si la place manque"),
+                        ("32", "32 bits"), ("16", "16 bits (deux fois moins de place)")):
+            self.bits.addItem(name, k)
+        self.bits.setCurrentIndex(["auto", "32", "16"].index(o["bits"]))
+        form.addRow("Images intermédiaires", self.bits)
+        lay.addLayout(form)
+        self.space = QLabel()
+        self.space.setWordWrap(True)
+        lay.addWidget(self.space)
+        for w_ in (self.drizzle, self.rgb_equal):
+            w_.toggled.connect(lambda *_a: self._update())
+        for w_ in (self.scale, self.pixfrac, self.lo, self.hi):
+            w_.valueChanged.connect(lambda *_a: self._update())
+        for w_ in (self.norm, self.weight, self.framing, self.bits):
+            w_.currentIndexChanged.connect(lambda *_a: self._update())
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Cancel
+                              | QDialogButtonBox.StandardButton.RestoreDefaults)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        bb.button(QDialogButtonBox.StandardButton.RestoreDefaults).setText("Réglages conseillés")
+        bb.button(QDialogButtonBox.StandardButton.RestoreDefaults).clicked.connect(self.defaults)
+        lay.addWidget(bb)
+        self._update()
+
+    def _rej_changed(self, *_a):
+        _name, lo, hi = SIRIL_REJECTIONS[self.rej.currentData()]
+        if lo is not None:
+            self.lo.setValue(lo)
+            self.hi.setValue(hi)
+        self._update()
+
+    def defaults(self):
+        d = SIRIL_STACK_DEFAULTS
+        for combo, table, key in ((self.rej, SIRIL_REJECTIONS, "rej"), (self.norm, SIRIL_NORMS, "norm"),
+                                  (self.weight, SIRIL_WEIGHTS, "weight"),
+                                  (self.framing, SIRIL_FRAMINGS, "framing")):
+            combo.setCurrentIndex(list(table).index(d[key]))
+        self.lo.setValue(d["lo"])
+        self.hi.setValue(d["hi"])
+        self.drizzle.setChecked(d["drizzle"])
+        self.scale.setValue(d["scale"])
+        self.pixfrac.setValue(d["pixfrac"])
+        self.rgb_equal.setChecked(d["rgb_equal"])
+        self.bits.setCurrentIndex(0)
+
+    def options(self):
+        return {"rej": self.rej.currentData(), "lo": self.lo.value(), "hi": self.hi.value(),
+                "norm": self.norm.currentData(), "weight": self.weight.currentData(),
+                "framing": self.framing.currentData(), "drizzle": self.drizzle.isChecked(),
+                "scale": self.scale.value(), "pixfrac": self.pixfrac.value(),
+                "rgb_equal": self.rgb_equal.isChecked(), "bits": self.bits.currentData()}
+
+    def _update(self):
+        o = self.options()
+        none = o["rej"] == "n"
+        self.lo.setEnabled(not none)
+        self.hi.setEnabled(not none)
+        self.scale.setEnabled(o["drizzle"])
+        self.pixfrac.setEnabled(o["drizzle"])
+        self.framing.setEnabled(not o["drizzle"])
+        self.framing.setToolTip(self.framing.toolTip() if not o["drizzle"] else
+                                "Avec le drizzle, le cadrage est celui de la référence.")
+        txt = "Empilement : " + siril_stack_summary(o) + "."
+        if self.info:
+            n, shape, cfa, types, n_flats, free = self.info
+            go = lambda b: f"{b / 1e9:.0f} Go"
+            n32 = siril_disk_need(n, shape, cfa, types, n_flats, 32, o)
+            n16 = siril_disk_need(n, shape, cfa, types, n_flats, 16, o)
+            txt += (f"\nPlace disque pour {n} brutes : {go(n32)} en 32 bits, {go(n16)} en 16 bits"
+                    + (f" ; {go(free)} libres." if free else "."))
+            if free and n16 > free:
+                txt += " ⚠ Même en 16 bits, ça ne tient pas."
+        self.space.setText(txt)
+
+    def accept(self):
+        save_siril_stack_options(self.options())
+        super().accept()
+
+
 class ExportDialog(QDialog):
     """Options de l'export vers un dossier de traitement."""
 
@@ -5397,6 +5666,15 @@ class ExportDialog(QDialog):
             "empilée et compose les palettes choisies.")
         row.addWidget(self.narrow, 1)
         bl.addLayout(row)
+        row = QHBoxLayout()
+        self.stack_label = QLabel(siril_stack_summary(siril_stack_options()))
+        self.stack_label.setWordWrap(True)
+        self.stack_btn = QPushButton("Réglages de l'empilement…")
+        self.stack_btn.clicked.connect(self.stack_settings)
+        row.addWidget(self.stack_label, 1)
+        row.addWidget(self.stack_btn)
+        bl.addLayout(row)
+        self.stack_info = None
         self.cb_script.toggled.connect(self._sync)
         self.cb_lights.toggled.connect(self._sync)
         self.cb_run.toggled.connect(self._sync)
@@ -5444,6 +5722,11 @@ class ExportDialog(QDialog):
         self._sync()
         self.adjustSize()
 
+    def stack_settings(self):
+        dlg = SirilStackDialog(self, self.stack_info)
+        if dlg.exec():
+            self.stack_label.setText(siril_stack_summary(siril_stack_options()))
+
     def _sync(self, *_):
         self.cb_weight.setEnabled(not self.rb_link.isChecked())
         structure = self.cb_lights.isChecked()
@@ -5452,6 +5735,7 @@ class ExportDialog(QDialog):
                                and self.cb_script.isChecked())
         self.narrow.setEnabled(self.cb_run.isEnabled()
                                and self.cb_run.isChecked())
+        self.stack_btn.setEnabled(structure and self.cb_script.isChecked())
 
     def browse(self):
         d = QFileDialog.getExistingDirectory(self, "Dossier de destination",
@@ -8321,6 +8605,7 @@ class MainWindow(QMainWindow):
             has_ser=any(f >= 0 for _, f in everything),
             has_measures=bool(self.measures),
             has_ref=self.ref is not None, kept_summary=kept_summary)
+        dlg.stack_info = self.stack_space_info(kept, default)
         if not dlg.exec():
             return
         o = dlg.options()
@@ -8424,17 +8709,17 @@ class MainWindow(QMainWindow):
                 script_note = ("Pas de script : les brutes ont plusieurs "
                                "filtres, à traiter séparément.")
             else:
+                stack_opts = siril_stack_options()
                 bits, space_note, space_bad = self.siril_space_plan(
-                    root, groups, created, is_cfa(lights_meta))
+                    root, groups, created, is_cfa(lights_meta), stack_opts)
                 try:
                     with open(os.path.join(root, "traitement.ssf"), "w",
                               encoding="ascii", newline="\n") as f:
                         f.write(siril_script(set(groups), is_cfa(lights_meta), siril_version(),
-                                             bits))
+                                             bits, stack_opts))
                     ver = siril_version()
-                    script_note = ("Script Siril : traitement.ssf (empilement Winsorized, "
-                                   "normalisation additive avec mise à l'échelle, pondération "
-                                   "par le bruit, sans drizzle"
+                    script_note = ("Script Siril : traitement.ssf ("
+                                   + siril_stack_summary(stack_opts)
                                    + (f" ; syntaxe de Siril {'.'.join(map(str, ver))}" if ver
                                       else " ; syntaxe de Siril 1.4") + ")"
                                    + (f"\n{space_note}" if space_note else ""))
@@ -8505,7 +8790,29 @@ class MainWindow(QMainWindow):
 
     # --- Siril ---------------------------------------------------------------
 
-    def siril_space_plan(self, root, groups, created, cfa):
+    def stack_space_info(self, srcs, dest):
+        """Pour la fenêtre des réglages d'empilement : (nombre de brutes, taille,
+        couleur, types, nombre de flats, place libre), ou None."""
+        metas = []
+        for src in srcs:
+            it = self.find_item(src)
+            metas.append((it.data(0, ROLE_META) if it is not None else None) or {"type": "light"})
+        lights = [src for src, m in zip(srcs, metas) if m["type"] == "light"]
+        m = self.measures.get(lights[0]) if lights else None
+        if not m or not m.get("shape"):
+            return None
+        try:
+            probe = os.path.abspath(dest or ".")
+            while not os.path.exists(probe):
+                probe = os.path.dirname(probe)
+            free = shutil.disk_usage(probe).free
+        except OSError:
+            free = None
+        types = {mm["type"] for mm in metas}
+        return (len(lights), tuple(m["shape"]), is_cfa(metas), types,
+                sum(1 for mm in metas if mm["type"] == "flat"), free)
+
+    def siril_space_plan(self, root, groups, created, cfa, stack_opts=None):
         """Place disque pour le script Siril : propose de vider les fichiers
         intermédiaires d'un traitement précédent (dossier process), puis
         choisit 32 bits, ou 16 bits si la place manque.
@@ -8551,9 +8858,19 @@ class MainWindow(QMainWindow):
         except OSError:
             return 32, "", False
         n_flats = len(groups.get("flat") or [])
-        need32 = siril_disk_need(len(lights), shape, cfa, set(groups), n_flats, 32)
-        need16 = siril_disk_need(len(lights), shape, cfa, set(groups), n_flats, 16)
+        so = stack_opts or SIRIL_STACK_DEFAULTS
+        need32 = siril_disk_need(len(lights), shape, cfa, set(groups), n_flats, 32, so)
+        need16 = siril_disk_need(len(lights), shape, cfa, set(groups), n_flats, 16, so)
         go = lambda b: f"{b / 1e9:.0f} Go"
+        forced = so.get("bits", "auto")
+        if forced == "32":
+            return 32, (f"Place disque pour Siril (32 bits) : {go(need32)} nécessaires, "
+                        f"{go(free)} libres." + (" ⚠ Ça ne tient pas." if need32 > free else "")), \
+                need32 > free
+        if forced == "16":
+            return 16, (f"Place disque pour Siril (16 bits) : {go(need16)} nécessaires, "
+                        f"{go(free)} libres." + (" ⚠ Ça ne tient pas." if need16 > free else "")), \
+                need16 > free
         if need32 <= free:
             return 32, f"Place disque pour Siril : {go(need32)} nécessaires, {go(free)} libres.", False
         if need16 <= free:
