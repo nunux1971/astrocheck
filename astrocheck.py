@@ -2345,10 +2345,17 @@ def is_cfa(metas):
     return any(m["type"] == "light" and m.get("bayer") for m in metas)
 
 
-def siril_script(types, cfa):
+def siril_script(types, cfa, version=None):
     """Script de prétraitement Siril adapté aux calibrations disponibles.
-    types : ensemble des types présents ; cfa : capteur couleur."""
+    types : ensemble des types présents ; cfa : capteur couleur ;
+    version : version de Siril installée (tuple), ou None (syntaxe 1.4).
+
+    Empilement des brutes : moyenne avec rejet Winsorized Sigma Clipping
+    (3 σ / 3 σ), normalisation additive avec mise à l'échelle, pondération
+    par le bruit de fond, sans drizzle. L'option de pondération a changé de
+    nom : -weight_from_noise jusqu'à Siril 1.2, -weight=noise ensuite."""
     has = types.__contains__
+    old = version is not None and tuple(version[:2]) < (1, 3)
     # Siril 1.4 n'exécute rien si le script contient des caractères non
     # ASCII (accents) : tout le texte reste en ASCII, comme les scripts
     # officiels.
@@ -2358,7 +2365,7 @@ def siril_script(types, cfa):
          "# repertoire de travail (voir la notice).",
          "############################################",
          "",
-         "requires 1.2.0",
+         "requires 1.2.0 1.3.0" if old else "requires 1.3.0",
          ""]
     if has("bias"):
         L += ["# Offset maitre", "cd biases", "convert bias -out=../process",
@@ -2404,8 +2411,11 @@ def siril_script(types, cfa):
           "# (light_00001 si vous avez numerote a l'export)",
           f"register {seq}",
           "",
-          "# Empilement",
-          f"stack r_{seq} rej 3 3 -norm=addscale -output_norm"
+          "# Empilement : moyenne avec rejet Winsorized Sigma Clipping (3 / 3),",
+          "# normalisation additive avec mise a l'echelle, ponderation par le",
+          "# bruit de fond, sans drizzle",
+          f"stack r_{seq} rej w 3 3 -norm=addscale -output_norm "
+          + ("-weight_from_noise" if old else "-weight=noise")
           + (" -rgb_equal" if cfa else "") + " -out=resultat",
           "",
           "load resultat",
@@ -5194,6 +5204,29 @@ def setting_bool(key, default):
 
 
 _SIRIL_CMD = None
+
+
+_SIRIL_VERSION = None
+
+
+def siril_version():
+    """Version de siril-cli installée (tuple d'entiers), ou None."""
+    global _SIRIL_VERSION
+    if _SIRIL_VERSION is not None:
+        return _SIRIL_VERSION or None
+    ver = ()
+    cmd = find_siril()
+    if cmd:
+        try:
+            out = subprocess.run(cmd + ["--version"], capture_output=True, text=True,
+                                 timeout=20, stdin=subprocess.DEVNULL)
+            m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", (out.stdout or "") + (out.stderr or ""))
+            if m:
+                ver = tuple(int(x) for x in m.groups(default="0"))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    _SIRIL_VERSION = ver
+    return ver or None
 
 
 def find_siril():
@@ -8363,8 +8396,13 @@ class MainWindow(QMainWindow):
                 try:
                     with open(os.path.join(root, "traitement.ssf"), "w",
                               encoding="ascii", newline="\n") as f:
-                        f.write(siril_script(set(groups), is_cfa(lights_meta)))
-                    script_note = "Script Siril : traitement.ssf"
+                        f.write(siril_script(set(groups), is_cfa(lights_meta), siril_version()))
+                    ver = siril_version()
+                    script_note = ("Script Siril : traitement.ssf (empilement Winsorized, "
+                                   "normalisation additive avec mise à l'échelle, pondération "
+                                   "par le bruit, sans drizzle"
+                                   + (f" ; syntaxe de Siril {'.'.join(map(str, ver))}" if ver
+                                      else " ; syntaxe de Siril 1.4") + ")")
                 except OSError as e:
                     script_note = f"Script non écrit : {e}"
 
