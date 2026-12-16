@@ -2345,7 +2345,31 @@ def is_cfa(metas):
     return any(m["type"] == "light" and m.get("bayer") for m in metas)
 
 
-def siril_script(types, cfa, version=None):
+def siril_calibrates(types, cfa):
+    """Le script Siril calibre-t-il les brutes (fichiers pp_light écrits) ?"""
+    return cfa or bool({"dark", "bias", "flat"} & set(types))
+
+
+def siril_disk_need(n_lights, shape, cfa, types, n_flats=0, bits=32):
+    """Place disque (octets) que le script Siril écrira dans le dossier
+    process : brutes calibrées (pp_light, en couleur après dématriçage),
+    brutes alignées (r_…), flats calibrés et résultat. Les conversions de
+    FITS sont des liens symboliques et ne comptent pas. shape : (l, h)."""
+    w, h = shape
+    px = float(w) * float(h)
+    b = bits // 8
+    ch = 3 if cfa else 1
+    need = 0.0
+    if siril_calibrates(types, cfa):
+        need += n_lights * px * ch * b                    # pp_light
+    need += n_lights * px * ch * b                        # r_ (alignement)
+    if "flat" in types and ({"bias", "darkflat"} & set(types)):
+        need += n_flats * px * b                          # pp_flat
+    need += px * ch * 4 * 2                               # masters et résultat
+    return need * 1.05
+
+
+def siril_script(types, cfa, version=None, bits=32):
     """Script de prétraitement Siril adapté aux calibrations disponibles.
     types : ensemble des types présents ; cfa : capteur couleur ;
     version : version de Siril installée (tuple), ou None (syntaxe 1.4).
@@ -2353,7 +2377,9 @@ def siril_script(types, cfa, version=None):
     Empilement des brutes : moyenne avec rejet Winsorized Sigma Clipping
     (3 σ / 3 σ), normalisation additive avec mise à l'échelle, pondération
     par le bruit de fond, sans drizzle. L'option de pondération a changé de
-    nom : -weight_from_noise jusqu'à Siril 1.2, -weight=noise ensuite."""
+    nom : -weight_from_noise jusqu'à Siril 1.2, -weight=noise ensuite.
+    bits : 16 pour écrire les images intermédiaires en 16 bits quand la place
+    manque (deux fois moins de disque) ; le résultat reste en 32 bits."""
     has = types.__contains__
     old = version is not None and tuple(version[:2]) < (1, 3)
     # Siril 1.4 n'exécute rien si le script contient des caractères non
@@ -2367,6 +2393,10 @@ def siril_script(types, cfa, version=None):
          "",
          "requires 1.2.0 1.3.0" if old else "requires 1.3.0",
          ""]
+    if bits == 16:
+        L += ["# Images intermediaires en 16 bits : deux fois moins de place",
+              "# disque (le resultat final reste en 32 bits)",
+              "set16bits", ""]
     if has("bias"):
         L += ["# Offset maitre", "cd biases", "convert bias -out=../process",
               "cd ../process", "stack bias rej 3 3 -nonorm", "cd ..", ""]
@@ -2414,6 +2444,7 @@ def siril_script(types, cfa, version=None):
           "# Empilement : moyenne avec rejet Winsorized Sigma Clipping (3 / 3),",
           "# normalisation additive avec mise a l'echelle, ponderation par le",
           "# bruit de fond, sans drizzle",
+          ] + (["set32bits"] if bits == 16 else []) + [
           f"stack r_{seq} rej w 3 3 -norm=addscale -output_norm "
           + ("-weight_from_noise" if old else "-weight=noise")
           + (" -rgb_equal" if cfa else "") + " -out=resultat",
@@ -8383,7 +8414,7 @@ class MainWindow(QMainWindow):
             weight_note = (f"Poids {WEIGHT_KEY} écrit dans {n_w} brute(s) "
                            f"sur {len(group)}.")
 
-        script_note = ""
+        script_note, space_bad = "", False
         if o["script"]:
             lights_meta = [m for m in metas if m["type"] == "light"]
             filters = {m.get("filter") for m in lights_meta if m.get("filter")}
@@ -8393,16 +8424,20 @@ class MainWindow(QMainWindow):
                 script_note = ("Pas de script : les brutes ont plusieurs "
                                "filtres, à traiter séparément.")
             else:
+                bits, space_note, space_bad = self.siril_space_plan(
+                    root, groups, created, is_cfa(lights_meta))
                 try:
                     with open(os.path.join(root, "traitement.ssf"), "w",
                               encoding="ascii", newline="\n") as f:
-                        f.write(siril_script(set(groups), is_cfa(lights_meta), siril_version()))
+                        f.write(siril_script(set(groups), is_cfa(lights_meta), siril_version(),
+                                             bits))
                     ver = siril_version()
                     script_note = ("Script Siril : traitement.ssf (empilement Winsorized, "
                                    "normalisation additive avec mise à l'échelle, pondération "
                                    "par le bruit, sans drizzle"
                                    + (f" ; syntaxe de Siril {'.'.join(map(str, ver))}" if ver
-                                      else " ; syntaxe de Siril 1.4") + ")")
+                                      else " ; syntaxe de Siril 1.4") + ")"
+                                   + (f"\n{space_note}" if space_note else ""))
                 except OSError as e:
                     script_note = f"Script non écrit : {e}"
 
@@ -8449,7 +8484,9 @@ class MainWindow(QMainWindow):
                          "au prochain export.")
         lines.append("\nRésumé de la nuit : " + SUMMARY_NAME)
 
-        if o["run"] and script_note.startswith("Script Siril"):
+        if space_bad and o["run"]:
+            lines.append("\nSiril n'a pas été lancé : libérez de la place d'abord.")
+        if o["run"] and script_note.startswith("Script Siril") and not space_bad:
             self.statusBar().showMessage(
                 f"{n} image(s) exportée(s) ; Siril démarre…", 8000)
             if warn:
@@ -8458,7 +8495,7 @@ class MainWindow(QMainWindow):
                            o["narrow"])
             return
 
-        box = QMessageBox(QMessageBox.Icon.Warning if warn else
+        box = QMessageBox(QMessageBox.Icon.Warning if (warn or space_bad) else
                           QMessageBox.Icon.Information, APP_NAME, "\n".join(lines),
                           QMessageBox.StandardButton.Ok, self)
         open_btn = box.addButton("Ouvrir le dossier", QMessageBox.ButtonRole.ActionRole)
@@ -8467,6 +8504,65 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(root))
 
     # --- Siril ---------------------------------------------------------------
+
+    def siril_space_plan(self, root, groups, created, cfa):
+        """Place disque pour le script Siril : propose de vider les fichiers
+        intermédiaires d'un traitement précédent (dossier process), puis
+        choisit 32 bits, ou 16 bits si la place manque.
+        Renvoie (bits, phrase pour le compte rendu, place insuffisante)."""
+        lights = groups.get("light") or []
+        shape = None
+        m = self.measures.get(lights[0]) if lights else None
+        if m and m.get("shape"):
+            shape = tuple(m["shape"])
+        elif created.get("light"):
+            try:
+                h = fits.getheader(created["light"][0])
+                shape = (int(h["NAXIS1"]), int(h["NAXIS2"]))
+            except Exception:   # noqa: BLE001
+                shape = None
+        if not shape:
+            return 32, "", False
+        proc = os.path.join(root, "process")
+        old = 0
+        for dirpath, _dirs, files in os.walk(proc):
+            for f in files:
+                try:
+                    old += os.lstat(os.path.join(dirpath, f)).st_size
+                except OSError:
+                    pass
+        if old > 1e9 and QMessageBox.question(
+                self, APP_NAME,
+                f"Le dossier process contient {old / 1e9:.0f} Go de fichiers "
+                "intermédiaires d'un traitement Siril précédent (brutes calibrées, "
+                "alignées…). Les supprimer avant le nouveau traitement ?\n"
+                f"{proc}") == QMessageBox.StandardButton.Yes:
+            for entry in os.listdir(proc):
+                path = os.path.join(proc, entry)
+                try:
+                    if os.path.isdir(path) and not os.path.islink(path):
+                        shutil.rmtree(path)
+                    else:
+                        os.remove(path)
+                except OSError:
+                    pass
+        try:
+            free = shutil.disk_usage(root).free
+        except OSError:
+            return 32, "", False
+        n_flats = len(groups.get("flat") or [])
+        need32 = siril_disk_need(len(lights), shape, cfa, set(groups), n_flats, 32)
+        need16 = siril_disk_need(len(lights), shape, cfa, set(groups), n_flats, 16)
+        go = lambda b: f"{b / 1e9:.0f} Go"
+        if need32 <= free:
+            return 32, f"Place disque pour Siril : {go(need32)} nécessaires, {go(free)} libres.", False
+        if need16 <= free:
+            return 16, (f"Place disque : en 32 bits il faudrait {go(need32)} ({go(free)} libres) ; "
+                        f"les images intermédiaires seront en 16 bits ({go(need16)}), "
+                        "le résultat reste en 32 bits."), False
+        return 16, (f"⚠ Place insuffisante pour Siril : il faut {go(need16)} même en 16 bits, "
+                    f"{go(free)} sont libres. Libérez de la place, exportez sur un autre "
+                    "disque, ou gardez moins de brutes."), True
 
     def run_siril(self, workdir, script, narrow="rgb"):
         if not find_siril():
