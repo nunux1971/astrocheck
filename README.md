@@ -76,6 +76,10 @@ de suite », la photo arrive en brouillon à relire dans l'administration du sit
 Le jeton demandé est la valeur `ERICASTRO_JETON_API` du fichier `/etc/ericastro/env` sur le
 serveur ; AstroCheck le garde dans `~/.config/astrocheck/astrocheck.conf`.
 
+## Version
+
+La version utilisée s'affiche dans la barre de titre et dans **Aide ▸ À propos d'AstroCheck…** (ou `python3 astrocheck.py --version`).
+
 ## Licence
 
 AstroCheck est un logiciel libre, distribué sous licence [GPL-2.0](LICENSE).

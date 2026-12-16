@@ -640,6 +640,12 @@ Chaque image issue d'une vidéo SER devient un fichier FITS nommé d'après la v
 
 Cette commande sert aussi à extraire quelques images d'un SER, ou à le convertir entièrement en FITS pour un logiciel qui ne lit pas les vidéos.
 
+## Version
+
+**Aide ▸ À propos d'AstroCheck…** indique la version utilisée et sa date (par exemple « 1.41 du 16 décembre 2026 »), le fichier lancé, les versions de Python, PyQt, NumPy et Astropy, la version de Siril trouvée, le chemin d'ASTAP et l'emplacement des réglages et des cadrages. Le bouton **Copier** met ces informations dans le presse-papiers, pratique pour signaler un problème. La version apparaît aussi dans la barre de titre, dans le résumé de la nuit et en tête du script Siril. En ligne de commande : `python3 astrocheck.py --version`.
+
+Après une mise à jour (`git pull`), relancez `sh installer_astrocheck.sh` : sinon le menu des applications lance toujours l'ancienne version, ce que la fenêtre À propos permet de vérifier (ligne « Fichier »).
+
 ## Raccourcis clavier
 
 | Touche | Action |
@@ -677,6 +683,7 @@ Cette commande sert aussi à extraire quelques images d'un SER, ou à le convert
 | Ctrl+E | Créer un SER avec les images sélectionnées |
 | Ctrl+Maj+E | Créer un SER avec toutes les images gardées |
 | Ctrl+Maj+S | Exporter vers un dossier pour Siril / PixInsight |
+| F1 | Notice (en ligne) |
 | Ctrl+Q | Quitter |
 
 Les touches de tri et de navigation agissent sur la liste de gauche. Si elles semblent sans effet, cliquez une fois sur un nom de fichier pour redonner la main à la liste.

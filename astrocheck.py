@@ -72,6 +72,12 @@ from PyQt6.QtWidgets import (
 
 APP_NAME = "AstroCheck"
 APP_ID = "astrocheck"           # fichiers, icône, réglages
+# Version : à augmenter à chaque modification publiée (1.N : N-ième
+# modification du dépôt), avec la date. Affichée par Aide ▸ À propos, par
+# « astrocheck.py --version », dans le résumé de la nuit et le script Siril.
+APP_VERSION = "1.41"
+APP_DATE = "2026-12-16"
+APP_URL = "https://github.com/nunux1971/astrocheck"
 FITS_EXT = (".fit", ".fits", ".fts", ".fit.gz", ".fits.gz")
 SER_EXT = (".ser",)
 RAW_EXT = (".cr2",)
@@ -130,6 +136,24 @@ BAYER_PATTERNS = ("RGGB", "BGGR", "GRBG", "GBRG")
 
 class Cancelled(Exception):
     pass
+
+
+MOIS = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août",
+        "septembre", "octobre", "novembre", "décembre")
+
+
+def fr_date(iso):
+    """« 2026-12-16 » → « 16 décembre 2026 »."""
+    try:
+        y, m, d = (int(x) for x in str(iso).split("-")[:3])
+        return f"{d} {MOIS[m - 1]} {y}"
+    except (ValueError, IndexError):
+        return str(iso)
+
+
+def html_escape(text):
+    import html
+    return html.escape(str(text))
 
 
 def is_fits(path):
@@ -2480,7 +2504,7 @@ def siril_script(types, cfa, version=None, bits=32, opts=None):
     # ASCII (accents) : tout le texte reste en ASCII, comme les scripts
     # officiels.
     L = ["############################################",
-         "# Script de pretraitement genere par AstroCheck",
+         f"# Script de pretraitement genere par AstroCheck {APP_VERSION}",
          "# Lancer dans Siril avec ce dossier comme",
          "# repertoire de travail (voir la notice).",
          "############################################",
@@ -7520,7 +7544,7 @@ class FramingManager(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(APP_NAME)
+        self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
         self.resize(1400, 860)
         self.setAcceptDrops(True)
 
@@ -7820,6 +7844,59 @@ class MainWindow(QMainWindow):
         graph_act.setToolTip("Évolution des mesures pendant la nuit (G)")
         m.addAction(graph_act)
         self.toolbar.addAction(graph_act)
+
+        m = mb.addMenu("Ai&de")
+        self._action(m, "Notice (en ligne)…",
+                     lambda: QDesktopServices.openUrl(QUrl(APP_URL + "/blob/main/NOTICE.md")),
+                     "F1")
+        m.addSeparator()
+        self._action(m, f"À propos d'{APP_NAME}…", self.about)
+
+    def about(self):
+        """Fenêtre « À propos » : version, date, environnement."""
+        def ver(mod):
+            try:
+                return __import__(mod).__version__
+            except Exception:   # noqa: BLE001
+                return "absent"
+        from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR
+        sv = siril_version()
+        astap = find_astap()
+        rows = [
+            ("Version", f"<b>{APP_VERSION}</b> du {fr_date(APP_DATE)}"),
+            ("Fichier", os.path.abspath(__file__)),
+            ("Python", sys.version.split()[0]),
+            ("PyQt / Qt", f"{PYQT_VERSION_STR} / {QT_VERSION_STR}"),
+            ("NumPy", ver("numpy")),
+            ("Astropy", ver("astropy")),
+            ("Siril", ".".join(map(str, sv)) if sv else ("trouvé" if find_siril() else "introuvable")),
+            ("ASTAP", astap[0] if astap else "introuvable"),
+            ("Réglages", settings().fileName()),
+            ("Cadrages", framings_path()),
+        ]
+        table = "".join(f"<tr><td style='padding-right:12px;color:#999'>{k}</td>"
+                        f"<td>{html_escape(str(v)) if k != 'Version' else v}</td></tr>"
+                        for k, v in rows)
+        box = QMessageBox(self)
+        box.setWindowTitle(f"À propos d'{APP_NAME}")
+        icon = QApplication.windowIcon()
+        if not icon.isNull():
+            box.setIconPixmap(icon.pixmap(96, 96))
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(f"<h2>{APP_NAME} {APP_VERSION}</h2>"
+                    "<p>Tri et analyse des brutes d'astrophotographie avant "
+                    "l'empilement.</p>")
+        box.setInformativeText(
+            f"<table>{table}</table><p>Logiciel libre, licence GPL-2.0.<br>"
+            f"<a href='{APP_URL}'>{APP_URL}</a></p>")
+        box.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        copy = box.addButton("Copier", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        if box.clickedButton() is copy:
+            QApplication.clipboard().setText(
+                f"{APP_NAME} {APP_VERSION} ({APP_DATE})\n"
+                + "\n".join(f"{k} : {v}" for k, v in rows[1:]))
 
     def _action(self, menu, text, slot, shortcut=None):
         act = QAction(text, self)
@@ -8983,7 +9060,8 @@ class MainWindow(QMainWindow):
         """Résumé de la nuit, à garder avec les données."""
         lines = ["AstroCheck — résumé de la nuit",
                  "=" * 40,
-                 f"Export du {datetime.now():%d/%m/%Y à %H:%M}",
+                 f"Export du {datetime.now():%d/%m/%Y à %H:%M} "
+                 f"(AstroCheck {APP_VERSION} du {fr_date(APP_DATE)})",
                  f"Dossier : {root}",
                  f"Logiciel prévu : "
                  f"{'Siril' if o['target'] == 'siril' else 'PixInsight'}",
@@ -11883,8 +11961,12 @@ class MainWindow(QMainWindow):
 
 
 def main():
+    if "--version" in sys.argv[1:]:
+        print(f"{APP_NAME} {APP_VERSION} ({APP_DATE})")
+        return
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
     app.setDesktopFileName(APP_ID)   # associe la fenêtre à astrocheck.desktop
     here = os.path.dirname(os.path.abspath(__file__))
     icon = QIcon.fromTheme(APP_ID)
